@@ -1,14 +1,14 @@
 defmodule Glasgow.MixProject do
   use Mix.Project
 
-  @version "0.1.2"
+  @version "0.1.3"
   @url "https://github.com/c2bw/glasgow"
 
   def project do
     [
       app: :glasgow,
       version: @version,
-      elixir: "~> 1.18",
+      elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       package: package(),
@@ -30,7 +30,7 @@ defmodule Glasgow.MixProject do
       {:mimic, "~> 1.7", only: :test},
       {:ex_doc, "~> 0.37.3", only: :dev, runtime: false},
       {:snappyrex, "~> 0.1"},
-      {:protobuf, "~> 0.14.1"},
+      {:protobuf, "~> 0.17.0"},
       {:req, "~> 0.5.0"}
     ]
   end

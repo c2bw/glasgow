@@ -8,7 +8,7 @@ defmodule Glasgow.Log do
     Task.Supervisor.start_child(Glasgow.TaskSupervisor, fn -> do_push(level, msg, ts, template, base_url, labels, metadata) end)
   end
 
-  def push(_, msg, _, _, _, _), do: IO.puts("Glasgow: Ignoring log message: unsupported format: #{inspect(msg)}")
+  def push(_, msg, _, _, _, _, _), do: IO.puts("Glasgow: Ignoring log message: unsupported format: #{inspect(msg)}")
 
   defp do_push(level, msg, ts, template, base_url, labels, metadata) do
     format_entry(template, level, msg, ts, metadata)

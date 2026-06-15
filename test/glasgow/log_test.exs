@@ -36,7 +36,7 @@ defmodule Glasgow.LogTest do
     end
 
     test "handles invalid message format" do
-      result = capture_io(fn -> Log.push(:info, {:invalid}, nil, nil, nil, nil) end)
+      result = capture_io(fn -> Log.push(:info, {:invalid}, nil, nil, nil, nil, nil) end)
       assert result =~ "Glasgow: Ignoring log message: unsupported format"
     end
   end
