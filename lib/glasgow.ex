@@ -9,7 +9,7 @@ defmodule Glasgow do
   ```elixir
   def deps do
   [
-    {:glasgow, "~> 0.1.2"}
+    {:glasgow, "~> 0.1.3"}
   ]
   end
   ```
