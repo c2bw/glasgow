@@ -14,7 +14,7 @@ defmodule Glasgow.MixProject do
       package: package(),
       docs: docs(),
       description: "Elixir Logger handler for Grafana Loki",
-      test_coverage: [ignore_modules: [~r/Logproto\./, ~r/Stats\./, Google.Protobuf.Timestamp]]
+      test_coverage: [summary: [threshold: 90], ignore_modules: [~r/Logproto\./, ~r/Stats\./, Google.Protobuf.Timestamp]]
     ]
   end
 
@@ -27,6 +27,9 @@ defmodule Glasgow.MixProject do
 
   defp deps do
     [
+      {:stream_data, "~> 1.2", only: :test},
+      {:credo, "~> 1.7", only: :dev, runtime: false},
+      {:dialyxir, "~> 1.4", only: :dev, runtime: false},
       {:mimic, "~> 1.7", only: :test},
       {:ex_doc, "~> 0.37.3", only: :dev, runtime: false},
       {:snappyrex, "~> 0.1.2"},

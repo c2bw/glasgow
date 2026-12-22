@@ -149,7 +149,8 @@ defmodule Glasgow.BufferTest do
           http_options: [body: "bad"],
           on_failure: true
         ] do
-      assert {:error, _} = Glasgow.Configuration.validate_and_set(%{key => value, url: "https://example.com"})
+      assert {:error, _} =
+               Glasgow.Configuration.validate_and_set(%{key => value, url: "https://example.com", labels: [{"app", "test"}]})
     end
   end
 end

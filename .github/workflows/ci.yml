@@ -16,7 +16,16 @@ concurrency:
 jobs:
   checks:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - otp: '28'
+            elixir: '1.20.0'
+          - otp: '29'
+            elixir: '1.20.2'
+
     env:
       LOKI_URL: http://127.0.0.1:13101
       LOKI_ORG_ID: glasgow
@@ -28,8 +37,8 @@ jobs:
 
       - uses: erlef/setup-beam@v1
         with:
-          otp-version: '29'
-          elixir-version: '1.20.2'
+          otp-version: ${{ matrix.otp }}
+          elixir-version: ${{ matrix.elixir }}
 
       - name: Select stable Rust for Snappyrex
         run: rustup default stable
@@ -38,6 +47,7 @@ jobs:
         run: |
           mix deps.get --check-locked
           mix deps.unlock --check-unused
+          mix hex.audit
 
       - name: Check formatting
         run: mix format --check-formatted
@@ -53,8 +63,23 @@ jobs:
       - name: Build documentation
         run: mix docs --warnings-as-errors
 
-      - name: Run offline tests
-        run: mix test --warnings-as-errors
+      - name: Check code quality
+        if: matrix.otp == '29'
+        run: mix credo
+
+      - name: Run offline tests and enforce coverage
+        run: mix test --cover --warnings-as-errors
+
+      - name: Upload coverage report
+        if: always() && matrix.otp == '29'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: cover/
+
+      - name: Check types
+        if: matrix.otp == '29'
+        run: mix dialyzer
 
       - name: Verify live Loki delivery and tenant isolation
         run: |

@@ -8,8 +8,13 @@ Workers format events, sort entries by timestamp within a batch, encode Protobuf
 compress with Snappy and POST to `/loki/api/v1/push`.
 
 A busy worker can delay a partial batch beyond `flush_interval`. With more than
-one worker, a later batch may arrive first. The queue limit counts events, so
-large reports can use considerably more memory than short messages.
+one worker, a later batch may arrive first. By default the queue counts events.
+Set `max_buffer_bytes` to additionally estimate the serialized size with
+`:erlang.external_size/1` on the logging process. This excludes running batches,
+ETS overhead and temporary allocations. It is not a VM memory ceiling.
+A single item larger than the budget is dropped. A worker splits large
+requests until they fit `max_batch_bytes` and drops any entry that cannot
+fit alone. Each part has its own delivery result.
 
 For example, at 500 events per second with all workers stalled, an empty
 10,000-event queue fills in about 20 seconds. Choose `:drop_oldest` to retain
@@ -39,6 +44,17 @@ Queue overflow and formatting failures use drop Telemetry. They do not invoke
 `on_failure`. Keep callbacks short and avoid calling `Glasgow.flush/0` inside
 them because the worker would wait on itself.
 
+The optional circuit breaker counts terminal failures separately per handler,
+endpoint and tenant. While open it immediately fails new batches with
+`{:error, 503, {:circuit, :open}}` and invokes the failure callback. It does
+not hold those batches for replay. After the cooldown, one worker probes
+the endpoint. Success resets the count and a failed probe restarts the cooldown.
+
+HTTP errors retain their response body. Transport errors return
+`{:error, 500, {:transport, reason}}` and other client errors carry
+`{:client, error}`. Match on the reason to distinguish a connection failure
+from a server response.
+
 ### Flush and shutdown
 
 Use `Glasgow.flush(:glasgow, 30_000)` before a short-lived script exits.
@@ -47,8 +63,18 @@ even when delivery failed or the handler has no buffer. A call timeout exits
 the caller and does not cancel the queued work.
 
 Removing the handler or stopping the application normally gives each buffer
-up to 15 seconds to drain. A crash or forced shutdown can lose pending events.
+up to `shutdown_timeout` milliseconds to drain (15 seconds by default).
+When time runs out the buffer cancels workers and reports outstanding entries.
+A server may already have accepted an interrupted request. A crash or forced shutdown can lose pending events.
 Use a durable store for records that must survive a process restart.
+
+## Runtime statistics
+
+Call `Glasgow.stats()` or `Glasgow.stats(:audit)` to inspect a running buffer.
+Before its first event the result can be `nil`. The snapshot reports `queued`,
+`capacity`, `queued_bytes` (nil with byte tracking disabled), `in_flight` workers,
+`delivered`, `failed`, `dropped`, `retries` and `last_success` in UTC. Counts
+reset on restart. A failed push and a queue drop have separate counters.
 
 ## Telemetry
 
@@ -79,8 +105,17 @@ end
 
 | Event | Measurements | Metadata |
 | --- | --- | --- |
-| `[:glasgow, :push]` | `count` formatted entries and `duration` in native time units, including formatting and retries | `handler` and final `status`. HTTP 204 means success. Transport failures also use 500. |
-| `[:glasgow, :drop]` | `count` discarded entries | `handler` and `reason`, one of `:drop_oldest`, `:drop_newest`, `:format`, `:worker_exit` or `:unavailable`. |
+| `[:glasgow, :push]` | `count` and `duration` in native time units | `status` and `kind` (`:http`, `:transport`, `:client` or `:circuit`). Success is HTTP 204. |
+| `[:glasgow, :drop]` | `count` | `reason` identifies the loss. |
+| `[:glasgow, :queue]` | `queued`, `capacity`, `queued_bytes` | Snapshot on admission. |
+| `[:glasgow, :batch]` | `bytes`, `compressed_bytes`, `streams` | Emitted after compression. |
+| `[:glasgow, :retry]` | `attempt`, `delay` in milliseconds | Emitted before each HTTP retry. |
+| `[:glasgow, :flush]` | `duration` in native time units | Emitted when an explicit flush of an active buffer completes. |
+
+All events include `handler` in the metadata. Drop reasons include `:drop_oldest`,
+`:drop_newest`, `:buffer_bytes`, `:line_bytes`, `:batch_bytes`, `:tenant`, `:label`,
+`:format`, `:worker_exit`, `:shutdown_timeout` and `:unavailable`.
+Admission listeners run on the logging process. Keep them fast.
 
 Count entries by summing `count`. Each push event represents one completed
 batch across all attempts. Direct sends return their outcome to the caller.
@@ -96,6 +131,15 @@ batch across all attempts. Direct sends return their outcome to the caller.
 | HTTP 429 or frequent drops | Check ingestion limits and worker latency before increasing concurrency. Increasing queue capacity buys time during bursts and uses more memory. |
 | `:format` drops | Check that the formatter handles OTP reports and format strings and returns valid chardata. |
 | Native dependency fails to compile | Run `rustc --version` and `cargo --version` in the build environment. Install the Rust toolchain there and retry `mix deps.compile snappyrex`. |
+
+## Patch upgrade
+
+For applications moving from 0.2.1, supply at least one label, remove unknown
+options and check pattern matches on transport failures. For example, match
+`{:error, 500, {:transport, :timeout}}` in place of `{:error, 500, :timeout}`.
+The public send and flush arities are unchanged. Byte limits, dynamic labels,
+JSON, tenant routing and circuit breaking require explicit configuration.
+Static labels, Snappyrex compression and the default retry count are unchanged.
 
 ## Upgrade checklist
 

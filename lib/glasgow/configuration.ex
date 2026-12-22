@@ -15,13 +15,20 @@ defmodule Glasgow.Configuration do
             org_id: nil,
             auth: nil,
             headers: [],
-            http_options: []
+            http_options: [],
+            shutdown_timeout: 15_000,
+            max_buffer_bytes: :infinity,
+            max_batch_bytes: :infinity,
+            max_line_bytes: :infinity,
+            oversized_line: :truncate,
+            tenant_route: nil,
+            circuit_breaker: nil
 
   @type t :: %__MODULE__{
           level: Logger.level(),
           metadata: list(atom()) | :all,
           url: String.t(),
-          labels: [{String.t(), String.t()}]
+          labels: list()
         }
 
   @doc """
@@ -31,21 +38,76 @@ defmodule Glasgow.Configuration do
   """
   @spec validate_and_set(map()) :: {:ok, t()} | {:error, String.t()}
   def validate_and_set(config) when is_map(config) do
-    config = struct(__MODULE__, Map.delete(config, :__struct__))
+    fields = Map.keys(Map.from_struct(%__MODULE__{}))
 
-    with :ok <- validate_level(config.level),
+    with :ok <- known_keys(Map.keys(Map.delete(config, :__struct__)), fields),
+         config = struct(__MODULE__, Map.delete(config, :__struct__)),
+         :ok <- validate_level(config.level),
          :ok <- validate_metadata(config.metadata),
          :ok <- validate_url(config.url),
          :ok <- validate_labels(config.labels),
          :ok <- validate_delivery(config),
+         :ok <- validate_limits(config),
          :ok <- validate_http(config) do
       {:ok, config}
-    else
-      {:error, reason} -> {:error, reason}
     end
   end
 
   def validate_and_set(_), do: {:error, "configuration must be a map"}
+
+  def known_keys(keys, allowed) do
+    case Enum.reject(keys, &(&1 in allowed)) do
+      [] ->
+        :ok
+
+      [key | _] ->
+        score = fn field -> String.jaro_distance(inspect(key), inspect(field)) end
+        closest = Enum.max_by(allowed, score)
+        hint = if score.(closest) >= 0.8, do: ". Did you mean #{inspect(closest)}?", else: ""
+        {:error, "Unknown option #{inspect(key)}#{hint}"}
+    end
+  end
+
+  defp validate_limits(c) do
+    cond do
+      c.shutdown_timeout not in 1..4_294_967_295 ->
+        {:error, "invalid shutdown_timeout"}
+
+      not Enum.all?([c.max_buffer_bytes, c.max_batch_bytes, c.max_line_bytes], &(&1 == :infinity or (is_integer(&1) and &1 > 0))) ->
+        {:error, "byte limits must be positive integers or :infinity"}
+
+      c.oversized_line not in [:truncate, :drop] ->
+        {:error, "invalid oversized_line"}
+
+      not valid_route?(c.tenant_route) ->
+        {:error, "invalid tenant_route"}
+
+      not valid_breaker?(c.circuit_breaker) ->
+        {:error, "invalid circuit_breaker"}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp valid_route?(nil), do: true
+
+  defp valid_route?({key, routes}) when is_atom(key) and is_map(routes) and map_size(routes) > 0 do
+    Enum.all?(routes, fn {_, org} -> header_value?(org) end)
+  end
+
+  defp valid_route?(_), do: false
+
+  defp valid_breaker?(nil), do: true
+
+  defp valid_breaker?(%{threshold: n, cooldown: ms} = opts) do
+    map_size(opts) == 2 and is_integer(n) and n > 0 and is_integer(ms) and ms > 0
+  end
+
+  defp valid_breaker?(_), do: false
+
+  defp valid_retries?(n), do: is_integer(n) and n >= 0
+  defp valid_callback?(f), do: is_nil(f) or is_function(f, 2)
 
   defp validate_delivery(config) do
     positive = [:batch_size, :flush_interval, :max_buffer_size, :max_concurrency]
@@ -66,10 +128,10 @@ defmodule Glasgow.Configuration do
       config.overflow not in [:drop_oldest, :drop_newest] ->
         {:error, "invalid overflow policy"}
 
-      not is_integer(config.max_retries) or config.max_retries < 0 ->
+      not valid_retries?(config.max_retries) ->
         {:error, "invalid max_retries"}
 
-      not is_nil(config.on_failure) and not is_function(config.on_failure, 2) ->
+      not valid_callback?(config.on_failure) ->
         {:error, "on_failure must have arity 2"}
 
       true ->
@@ -132,7 +194,7 @@ defmodule Glasgow.Configuration do
   def validate_url(url) do
     with true <- is_binary(url) and String.valid?(url),
          {:ok, %URI{scheme: scheme, host: host, port: port, query: nil, fragment: nil, userinfo: nil}} <- URI.new(url),
-         true <- scheme in ["http", "https"] and host not in [nil, ""] and port in 1..65535 do
+         true <- scheme in ["http", "https"] and host not in [nil, ""] and port in 1..65_535 do
       :ok
     else
       _ -> {:error, "invalid url, expected an HTTP or HTTPS base URL"}
@@ -141,11 +203,22 @@ defmodule Glasgow.Configuration do
 
   def valid_name?(key), do: is_binary(key) and Regex.match?(~r/\A[a-zA-Z_][a-zA-Z0-9_]*\z/, key)
 
+  defp label_value?({:event, :level}), do: true
+  defp label_value?({:metadata, key}), do: is_atom(key)
+
+  defp label_value?({:metadata, key, allowed}) do
+    is_atom(key) and is_list(allowed) and allowed != [] and Enum.all?(allowed, &(is_binary(&1) and String.valid?(&1)))
+  end
+
+  defp label_value?(value), do: is_binary(value) and String.valid?(value)
+
+  def validate_labels([]), do: {:error, "at least one label is required"}
+
   def validate_labels(labels) do
     valid =
       is_list(labels) and
         Enum.all?(labels, fn
-          {key, value} -> valid_name?(key) and is_binary(value) and String.valid?(value)
+          {key, value} -> valid_name?(key) and label_value?(value)
           _ -> false
         end)
 
@@ -168,10 +241,10 @@ defmodule Glasgow.Configuration do
     end
   end
 
-  defp validate_level(level) when is_atom(level), do: is_valid_level(level)
+  defp validate_level(level) when is_atom(level), do: valid_level?(level)
   defp validate_level(level), do: {:error, "invalid log level: #{inspect(level)}"}
 
-  defp is_valid_level(level) do
+  defp valid_level?(level) do
     Logger.levels()
     |> Enum.member?(level)
     |> case do

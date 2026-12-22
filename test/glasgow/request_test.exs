@@ -11,6 +11,13 @@ defmodule Glasgow.RequestTest do
     assert Enum.map(stream.entries, &{&1.timestamp.seconds, &1.timestamp.nanos}) == Enum.sort(values)
   end
 
+  test "all entry constructors produce protobuf timestamps" do
+    assert %Google.Protobuf.Timestamp{} = Request.entry("now").timestamp
+    dt = ~U[2025-01-01 01:02:03.456789Z]
+    assert Request.entry("line", dt) == Request.entry("line", DateTime.to_naive(dt))
+    assert Request.entry("line", dt).timestamp == Timestamp.from(dt)
+  end
+
   test "normalizes negative fractional timestamps" do
     assert Timestamp.from(~U[1969-12-31 23:59:59.500000Z]) == Timestamp.new(-1, 500_000_000)
   end

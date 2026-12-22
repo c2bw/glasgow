@@ -11,7 +11,9 @@ Attach it as an OTP handler to forward ordinary messages, structured reports and
 format strings from existing code. For a single synchronous push, use `Glasgow.send/3`.
 
 * Batch events in a bounded queue and send Snappy-compressed Protobuf requests.
-* Set retry and overflow policies and observe failures through Telemetry.
+* Inspect delivery with `Glasgow.stats/0` and Telemetry.
+* Optionally bound payload sizes, enable a circuit breaker or emit JSON.
+* Group events into streams by level or metadata and route tenants through an explicit map.
 * Select structured metadata per entry and authenticate to hosted or multi-tenant Loki.
 
 ## Installation
@@ -86,8 +88,9 @@ flowchart LR
 ```
 
 By default, each handler queues up to 10,000 events and sends batches of up to
-100 with one worker. A one-second timer triggers partial batches. The logging
-process waits for queue admission. Workers handle formatting and network I/O.
+100 with one worker. A one-second timer triggers partial batches. After buffer startup,
+logging processes reserve queue space directly in ETS without waiting for a worker
+reply. Workers handle formatting and network I/O.
 
 **Delivery is best effort.** A full queue discards the oldest waiting entry by
 default. Crashes can lose queued events and retries can produce duplicates.
