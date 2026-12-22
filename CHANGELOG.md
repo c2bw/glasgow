@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [0.2.2](https://github.com/c2bw/glasgow/compare/v0.2.1...v0.2.2)
 
 ### Added
 
