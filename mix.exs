@@ -1,7 +1,7 @@
 defmodule Glasgow.MixProject do
   use Mix.Project
 
-  @version "0.2.2"
+  @version "0.2.4"
   @url "https://github.com/c2bw/glasgow"
 
   def project do
@@ -20,7 +20,7 @@ defmodule Glasgow.MixProject do
 
   def application do
     [
-      extra_applications: [:logger],
+      extra_applications: [:logger, :crypto],
       mod: {Glasgow.Application, []}
     ]
   end

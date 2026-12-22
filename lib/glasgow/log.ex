@@ -1,17 +1,32 @@
 defmodule Glasgow.Log do
   @moduledoc false
   alias Glasgow.{Circuit, Queue}
-  alias Glasgow.Loki.{Client, Request}
+  alias Glasgow.Loki.{Batch, Client, Request}
+  alias Glasgow.Spool
 
   def deliver(q, config, batch) do
     started = System.monotonic_time()
 
-    batch
-    |> Enum.flat_map(fn {formatter, event} -> prepare(q, config, formatter, event) end)
-    |> deliver_rows(q, config, started)
+    {skipped, batches} =
+      batch
+      |> Enum.flat_map(&prepare(q, config, &1))
+      |> Batch.split(config.max_batch_bytes)
+
+    for {:oversize, path} <- skipped do
+      Queue.drop(q, :batch_bytes)
+      Spool.finish(q, config, path, :oversize)
+    end
+
+    batches
+    |> Enum.with_index()
+    |> Enum.map(fn {part, i} ->
+      push(q, config, part, if(i == 0, do: started, else: System.monotonic_time()))
+    end)
   end
 
-  defp prepare(q, c, {formatter, options}, event) do
+  def prepare(_q, _config, {:prepared, row}), do: [row]
+
+  def prepare(q, c, {{formatter, options}, event}) do
     options = if formatter == Logger.Formatter, do: %{options | metadata: c.metadata}, else: options
     line = formatter.format(event, options) |> IO.chardata_to_string()
 
@@ -27,7 +42,7 @@ defmodule Glasgow.Log do
           %Logproto.LabelPairAdapter{name: Atom.to_string(key), value: text(value)}
         end
 
-      [{labels, %{entry | structuredMetadata: pairs}}]
+      [{labels, %{entry | structuredMetadata: pairs}, nil}]
     else
       {:error, reason} ->
         Queue.drop(q, reason)
@@ -71,42 +86,27 @@ defmodule Glasgow.Log do
     end
   end
 
-  defp deliver_rows([], _, _, _), do: :ok
-
-  defp deliver_rows(rows, q, c, started) do
-    request =
-      rows
-      |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
-      |> Enum.map(fn {labels, entries} -> Request.stream(entries, labels) end)
-      |> Request.push_request()
-
-    cond do
-      c.max_batch_bytes == :infinity or byte_size(Logproto.PushRequest.encode(request)) <= c.max_batch_bytes ->
-        push(q, c, request, started)
-
-      length(rows) == 1 ->
-        Queue.drop(q, :batch_bytes)
-
-      true ->
-        {left, right} = Enum.split(rows, div(length(rows), 2))
-        deliver_rows(left, q, c, started)
-        deliver_rows(right, q, c, System.monotonic_time())
-    end
-  end
-
   defp push(q, c, request, started) do
-    entries = Enum.flat_map(request.streams, & &1.entries)
+    entries = request.entries
     result = Circuit.run(q, c, fn -> send_request(request, q, c) end)
     {status, kind} = outcome(result)
     count = length(entries)
     Queue.inc(q, if(result == :ok, do: :delivered, else: :failed), count)
-    if result == :ok, do: :ets.insert(q.counters, {:last_success, DateTime.utc_now()})
+
+    if result == :ok do
+      :ets.insert(q.counters, [{:last_success, DateTime.utc_now()}, {:consecutive_failures, 0}])
+    else
+      Queue.inc(q, :consecutive_failures, 1)
+    end
+
     Queue.emit(q, :push, %{count: count, duration: System.monotonic_time() - started}, %{status: status, kind: kind})
+    if c.spool_dir, do: Enum.each(request.paths, &Spool.finish(q, c, &1, result))
     if result != :ok, do: failure(c.on_failure, entries, result)
+    result
   end
 
   defp send_request(request, q, c) do
-    Client.push(request, c.url, [queue: q] ++ Glasgow.Configuration.client_options(c))
+    Client.push_encoded(request.raw, request.streams, c.url, [queue: q] ++ Glasgow.Configuration.client_options(c))
   catch
     _, reason -> {:error, 500, {:client, reason}}
   end

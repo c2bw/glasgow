@@ -25,13 +25,18 @@ defmodule Glasgow.Loki.Client do
   """
   @spec push(PushRequest.t(), String.t(), Keyword.t()) :: :ok | {:error, non_neg_integer(), term()}
   def push(%PushRequest{} = request, base_url, opts \\ []) do
+    push_encoded(PushRequest.encode(request), length(request.streams), base_url, opts)
+  end
+
+  def push_encoded(raw, streams, base_url, opts) do
     path = Keyword.get(opts, :path, @api_push_path)
-    raw = PushRequest.encode(request)
     {:ok, encoded} = Snappyrex.compress(raw, format: :raw)
     queue = opts[:queue]
 
     if queue do
-      Queue.emit(queue, :batch, %{bytes: byte_size(raw), compressed_bytes: byte_size(encoded), streams: length(request.streams)})
+      Queue.inc(queue, :bytes, byte_size(raw))
+      Queue.inc(queue, :compressed_bytes, byte_size(encoded))
+      Queue.emit(queue, :batch, %{bytes: byte_size(raw), compressed_bytes: byte_size(encoded), streams: streams})
     end
 
     opts
@@ -49,7 +54,7 @@ defmodule Glasgow.Loki.Client do
       retry_log_level: false
     )
     |> Req.new()
-    |> Req.post()
+    |> then(opts[:transport] || (&Req.post/1))
     |> case do
       {:ok, %Req.Response{status: 204}} -> :ok
       {:ok, %Req.Response{status: status, body: body}} -> {:error, status, body}

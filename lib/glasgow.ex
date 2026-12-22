@@ -60,14 +60,73 @@ defmodule Glasgow do
   @spec stats(atom()) :: map() | nil
   def stats(id \\ :glasgow), do: Glasgow.Buffer.stats(id)
 
+  @doc "Local delivery health from recent outcomes, circuit state and queue utilization. Performs no network request."
+  @spec health(atom()) :: map()
+  def health(id \\ :glasgow) do
+    case stats(id) do
+      nil ->
+        %{status: :idle}
+
+      metrics ->
+        ratio = metrics.queued / max(metrics.capacity, 1)
+        status = if ratio >= 0.9 or metrics.circuit != :closed or metrics.consecutive_failures > 0, do: :degraded, else: :healthy
+        Map.merge(metrics, %{status: status, queue_utilization: ratio})
+    end
+  end
+
+  @doc "Formats local counters for a Prometheus text endpoint. Returns an empty string before startup."
+  @spec prometheus(atom()) :: String.t()
+  def prometheus(id \\ :glasgow) do
+    case stats(id) do
+      nil -> ""
+      metrics -> Glasgow.Metrics.render(id, metrics)
+    end
+  end
+
+  @doc "Updates selected config keys on a registered Glasgow handler. Already admitted events retain their config."
+  @spec configure(atom(), map()) :: :ok | {:error, term()}
+  def configure(id \\ :glasgow, changes) when is_map(changes) do
+    with {:ok, c} <- handler_config(id) do
+      :logger.update_handler_config(id, :config, Map.merge(Map.from_struct(c), changes))
+    end
+  end
+
+  @doc """
+  Synchronously replay stored entries using the registered handler's current
+  credentials. The source is `:pending` or `:dead`. Retry `{:error, :busy}` when
+  producers are quiet. A lost acknowledgement can cause duplicate ingestion.
+  """
+  @spec replay(atom(), :pending | :dead) :: map() | {:error, term()}
+  def replay(id \\ :glasgow, source \\ :pending) when source in [:pending, :dead] do
+    with {:ok, c} <- handler_config(id), do: internal(fn -> Glasgow.Buffer.replay(id, c, source) end)
+  end
+
+  defp handler_config(id) do
+    case :logger.get_handler_config(id) do
+      {:ok, %{module: __MODULE__, config: config}} -> {:ok, config}
+      _ -> {:error, :unknown_handler}
+    end
+  end
+
   @impl true
   def log(%{level: level} = event, %{formatter: formatter, config: config} = handler) do
     unless Process.get(:glasgow_internal) || Logger.compare_levels(level, config.level) == :lt do
       config = if is_struct(config, Glasgow.Configuration), do: config, else: struct(Glasgow.Configuration, config)
-      Glasgow.Buffer.enqueue(Map.get(handler, :id, :glasgow), config, formatter, event)
+      internal(fn -> Glasgow.Buffer.enqueue(Map.get(handler, :id, :glasgow), config, formatter, event) end)
     end
 
     :ok
+  end
+
+  # Admission and replay can call user code on the caller's process.
+  defp internal(fun) do
+    previous = Process.put(:glasgow_internal, true)
+
+    try do
+      fun.()
+    after
+      if is_nil(previous), do: Process.delete(:glasgow_internal), else: Process.put(:glasgow_internal, previous)
+    end
   end
 
   @impl true

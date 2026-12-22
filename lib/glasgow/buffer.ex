@@ -3,7 +3,7 @@ defmodule Glasgow.Buffer do
   use GenServer, restart: :transient, shutdown: :infinity
   alias Glasgow.Queue
 
-  defstruct [:queue, :timer, due: 0, tasks: %{}, waiters: []]
+  defstruct [:queue, :timer, due: 0, tasks: %{}, waiters: %{}]
 
   def start_link(id), do: GenServer.start_link(__MODULE__, id)
 
@@ -20,24 +20,37 @@ defmodule Glasgow.Buffer do
     ArgumentError -> nil
   end
 
+  def replay(_, %{spool_dir: nil}, _), do: {:error, :disabled}
+  def replay(id, config, source), do: Glasgow.Spool.replay(lookup(id) || start(id), config, source)
+
   def enqueue(id, config, formatter, event) do
     q = lookup(id) || start(id)
 
-    case config.tenant_route do
-      nil ->
-        Queue.put(q, config, formatter, event)
+    with {:ok, routed} <- route(config, event),
+         {:ok, clean} <- Glasgow.Policy.apply_event(config, event) do
+      Glasgow.Spool.enqueue(q, routed, formatter, clean)
+    else
+      {:error, :sampled} ->
+        Queue.inc(q, :sampled, 1)
+        Queue.emit(q, :sample, %{count: 1}, %{level: event.level})
 
-      {field, routes} ->
-        with {:ok, value} <- Map.fetch(event.meta, field),
-             {:ok, org} <- Map.fetch(routes, value) do
-          Queue.put(q, %{config | org_id: org}, formatter, event)
-        else
-          _ -> Queue.drop(q, :tenant)
-        end
+      {:error, reason} ->
+        Queue.drop(q, reason)
     end
   catch
     kind, reason when kind == :exit or reason == :badarg or is_struct(reason, ArgumentError) ->
       :telemetry.execute([:glasgow, :drop], %{count: 1}, %{handler: id, reason: :unavailable})
+  end
+
+  defp route(%{tenant_route: nil} = c, _), do: {:ok, c}
+
+  defp route(%{tenant_route: {field, routes}} = c, event) do
+    with {:ok, key} <- Map.fetch(event.meta, field),
+         {:ok, org} <- Map.fetch(routes, key) do
+      {:ok, %{c | org_id: org}}
+    else
+      _ -> {:error, :tenant}
+    end
   end
 
   defp start(id) do
@@ -52,7 +65,16 @@ defmodule Glasgow.Buffer do
     started = System.monotonic_time()
 
     if q = lookup(id) do
-      GenServer.call(q.owner, {:flush, Queue.marker()}, timeout)
+      token = make_ref()
+
+      try do
+        GenServer.call(q.owner, {:flush, Queue.marker(), token}, timeout)
+      catch
+        :exit, reason ->
+          send(q.owner, {:cancel_flush, token})
+          exit(reason)
+      end
+
       Queue.emit(q, :flush, %{duration: System.monotonic_time() - started})
     end
 
@@ -75,6 +97,8 @@ defmodule Glasgow.Buffer do
     Process.put(:glasgow_internal, true)
     q = Queue.new(id)
 
+    Process.send_after(self(), :recover, 1_000)
+
     case Registry.register(Glasgow.Registry, id, q) do
       {:ok, _} -> {:ok, %__MODULE__{queue: q}}
       {:error, reason} -> {:stop, reason}
@@ -82,11 +106,22 @@ defmodule Glasgow.Buffer do
   end
 
   @impl true
-  def handle_call({:flush, seq}, from, state) do
-    {:noreply, dispatch(%{state | due: max(seq, state.due), waiters: [{seq, from} | state.waiters]})}
+  def handle_call({:flush, seq, token}, {caller, _} = from, state) do
+    waiter = {seq, from, Process.monitor(caller)}
+    {:noreply, dispatch(%{state | due: max(seq, state.due), waiters: Map.put(state.waiters, token, waiter)})}
   end
 
   @impl true
+  def handle_info({:cancel_flush, token}, state) do
+    {:noreply, forget(state, token)}
+  end
+
+  def handle_info(:recover, state) do
+    Queue.recover(state.queue)
+    Process.send_after(self(), :recover, 1_000)
+    {:noreply, dispatch(state)}
+  end
+
   def handle_info(:dispatch, state) do
     :ets.delete(state.queue.counters, :wake)
     {:noreply, dispatch(state)}
@@ -104,12 +139,16 @@ defmodule Glasgow.Buffer do
   end
 
   def handle_info({:DOWN, ref, :process, _, _}, state) do
-    {_, count, _} = Map.fetch!(state.tasks, ref)
-    Queue.drop(state.queue, :worker_exit, count)
-    {:noreply, complete(state, ref)}
+    if Map.has_key?(state.tasks, ref) do
+      {:noreply, complete(state, ref)}
+    else
+      {:noreply, %{state | waiters: Map.reject(state.waiters, fn {_, {_, _, monitor}} -> monitor == ref end)}}
+    end
   end
 
   defp complete(state, ref) do
+    {_, count, pid} = Map.fetch!(state.tasks, ref)
+    Queue.finish_worker(state.queue, pid, count, :worker_exit)
     Queue.inc(state.queue, :in_flight, -1)
     dispatch(%{state | tasks: Map.delete(state.tasks, ref)})
   end
@@ -146,7 +185,7 @@ defmodule Glasgow.Buffer do
         task =
           Task.Supervisor.async_nolink(Glasgow.TaskSupervisor, fn ->
             Process.put(:glasgow_internal, true)
-            Glasgow.Log.deliver(q, config, batch)
+            Glasgow.Log.deliver(Map.put(q, :worker, self()), config, batch)
           end)
 
         Queue.inc(q, :in_flight, 1)
@@ -177,13 +216,30 @@ defmodule Glasgow.Buffer do
     %{state | timer: nil}
   end
 
-  defp notify(%{waiters: []} = state, _), do: state
+  defp forget(state, token) do
+    case Map.pop(state.waiters, token) do
+      {nil, _} ->
+        state
+
+      {{_, _, ref}, rest} ->
+        Process.demonitor(ref, [:flush])
+        %{state | waiters: rest}
+    end
+  end
+
+  defp notify(state, _) when map_size(state.waiters) == 0, do: state
 
   defp notify(state, first) do
     earliest = Enum.reduce(state.tasks, first, fn {_, {seq, _, _}}, acc -> min(seq, acc) end)
-    {done, pending} = Enum.split_with(state.waiters, fn {seq, _} -> seq < earliest end)
-    for {_, from} <- done, do: GenServer.reply(from, :ok)
-    %{state | waiters: pending}
+
+    Enum.reduce(state.waiters, state, fn
+      {token, {seq, from, _}}, acc when seq < earliest ->
+        GenServer.reply(from, :ok)
+        forget(acc, token)
+
+      _, acc ->
+        acc
+    end)
   end
 
   @impl true
@@ -204,13 +260,15 @@ defmodule Glasgow.Buffer do
       {:DOWN, _, :process, _, _} = message -> resume(state, message, deadline)
     after
       max(0, deadline - System.monotonic_time(:millisecond)) ->
-        n =
-          Enum.reduce(state.tasks, :ets.info(state.queue.events, :size), fn {_, {_, count, pid}}, sum ->
-            Process.exit(pid, :kill)
-            sum + count
-          end)
+        for {ref, {_, count, pid}} <- state.tasks do
+          Process.exit(pid, :kill)
 
-        Queue.drop(state.queue, :shutdown_timeout, n)
+          receive do
+            {:DOWN, ^ref, :process, _, _} -> Queue.finish_worker(state.queue, pid, count, :shutdown_timeout)
+          end
+        end
+
+        Queue.drop(state.queue, :shutdown_timeout, :ets.info(state.queue.events, :size))
     end
   end
 

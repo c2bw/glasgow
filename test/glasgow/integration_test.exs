@@ -66,6 +66,50 @@ defmodule Glasgow.IntegrationTest do
     end
   end
 
+  @tag :tmp_dir
+  test "replays sanitized records to live Loki after losing the original worker", %{tmp_dir: dir} do
+    url = System.fetch_env!("LOKI_URL")
+    org = System.get_env("LOKI_ORG_ID", "glasgow")
+    run = Base.encode16(:crypto.strong_rand_bytes(8))
+    parent = self()
+
+    config = %{
+      url: url,
+      org_id: org,
+      labels: [{"run", run}],
+      batch_size: 1,
+      spool_dir: dir,
+      redact: [:password],
+      structured_metadata: [:trace_id],
+      trace_context: fn _ -> %{trace_id: run} end,
+      transport: fn _ ->
+        send(parent, {:blocked, self()})
+        Process.sleep(:infinity)
+      end
+    }
+
+    opts = %{config: config, formatter: {Glasgow.JSONFormatter, %{metadata: [:password]}}}
+    :ok = :logger.add_handler(:recovery, Glasgow, opts)
+    on_exit(fn -> :logger.remove_handler(:recovery) end)
+    {:ok, handler} = :logger.get_handler_config(:recovery)
+
+    Glasgow.log(
+      %{level: :error, msg: {:string, "offline"}, meta: %{password: "remove-me", time: System.system_time(:microsecond)}},
+      handler
+    )
+
+    assert_receive {:blocked, pid}, 1000
+    Process.exit(pid, :kill)
+    Glasgow.flush(:recovery)
+    :ok = :logger.remove_handler(:recovery)
+    :ok = :logger.add_handler(:recovery, Glasgow, %{opts | config: %{config | transport: nil}})
+    assert %{delivered: 1, failed: 0} = Glasgow.replay(:recovery)
+    assert %{delivered: 0} = Glasgow.replay(:recovery)
+    query = ~s({run="#{run}"} | trace_id="#{run}")
+    assert [json] = lines(url, org, query)
+    assert %{"message" => "offline", "metadata" => %{"password" => "[REDACTED]"}} = JSON.decode!(json)
+  end
+
   defp lines(url, org, query) do
     response = Req.get!(url <> "/loki/api/v1/query_range", headers: [{"X-Scope-OrgID", org}], params: [query: query])
     assert response.status == 200
