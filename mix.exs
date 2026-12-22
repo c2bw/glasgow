@@ -31,6 +31,7 @@ defmodule Glasgow.MixProject do
       {:ex_doc, "~> 0.37.3", only: :dev, runtime: false},
       {:snappyrex, "~> 0.1"},
       {:protobuf, "~> 0.17.0"},
+      {:telemetry, "~> 1.0"},
       {:req, "~> 0.6.0"}
     ]
   end

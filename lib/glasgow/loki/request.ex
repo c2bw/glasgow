@@ -35,12 +35,13 @@ defmodule Glasgow.Loki.Request do
     labels_string =
       labels
       |> Enum.reverse()
-      |> Enum.map(fn {l, v} -> ~s(#{l}="#{v}") end)
-      |> Enum.join(",")
+      |> Enum.map(fn {l, v} -> [l, "=", JSON.encode!(v)] end)
+      |> Enum.intersperse(",")
+      |> IO.iodata_to_binary()
 
     %StreamAdapter{
       labels: "{#{labels_string}}",
-      entries: entries |> Enum.sort_by(fn %EntryAdapter{timestamp: t} -> t end, :asc)
+      entries: entries |> Enum.sort_by(fn %EntryAdapter{timestamp: t} -> {t.seconds, t.nanos} end, :asc)
     }
   end
 

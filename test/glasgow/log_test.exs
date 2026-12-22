@@ -1,48 +1,51 @@
 defmodule Glasgow.LogTest do
   use ExUnit.Case
-  alias Glasgow.Log
+  use Mimic
 
-  setup do
-    # Mock timestamp for consistent testing
-    # 2023-05-12 12:00:00.000000
-    timestamp = 1_683_900_000_000_000
-    template = [:time, " ", :message]
+  setup :set_mimic_global
 
-    {:ok,
-     %{
-       timestamp: timestamp,
-       template: template,
-       base_url: "http://loki:3100",
-       labels: %{"app" => "test"},
-       metadata: []
-     }}
-  end
+  test "forwards each string, report and format-string event exactly once" do
+    parent = self()
 
-  describe "push/7" do
-    test "handles valid log message", %{timestamp: ts, template: template} = context do
-      result =
-        Log.push(
-          :info,
-          {:string, "test message"},
-          ts,
-          {nil, %{template: template}},
-          context.base_url,
-          context.labels,
-          context.metadata
-        )
+    Mimic.stub(Req, :post, fn request ->
+      send(parent, {:push, request.body})
+      {:ok, %Req.Response{status: 204}}
+    end)
 
-      assert match?({:ok, _}, result)
-      assert is_pid(elem(result, 1))
+    handler = %{
+      formatter: Logger.Formatter.new(format: "$level $message", colors: [enabled: false]),
+      config: %{
+        batch_size: 1,
+        level: :info,
+        url: "http://localhost:3100",
+        labels: [{"app", "test"}],
+        metadata: []
+      }
+    }
+
+    time = 1_683_900_000_123_456
+    report_cb = fn %{code: code} -> {~c"report ~B", [code]} end
+
+    for {msg, extra} <- [
+          {{:string, "plain"}, %{}},
+          {{:report, %{code: 42}}, %{report_cb: report_cb}},
+          {{~c"failure ~B", [17]}, %{}}
+        ] do
+      assert :ok = Glasgow.log(%{level: :error, msg: msg, meta: Map.put(extra, :time, time)}, handler)
     end
 
-    test "handles invalid message format" do
-      result = capture_io(fn -> Log.push(:info, {:invalid}, nil, nil, nil, nil, nil) end)
-      assert result =~ "Glasgow: Ignoring log message: unsupported format"
-    end
-  end
+    assert :ok = Glasgow.flush()
 
-  # Helper to capture IO output
-  defp capture_io(fun) do
-    ExUnit.CaptureIO.capture_io(fun)
+    lines =
+      for _ <- 1..3 do
+        assert_received {:push, body}
+        {:ok, bytes} = Snappyrex.decompress(body, format: :raw)
+        [%{entries: [entry], labels: ~s({app="test"})}] = Logproto.PushRequest.decode(bytes).streams
+        assert entry.timestamp == Glasgow.Timestamp.from(time)
+        entry.line
+      end
+
+    assert Enum.sort(lines) == ["error failure 17", "error plain", "error report 42"]
+    refute_received {:push, _}
   end
 end

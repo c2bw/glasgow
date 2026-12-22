@@ -45,8 +45,8 @@ defmodule Glasgow.Timestamp do
 
   @spec from_nanoseconds(non_neg_integer()) :: t()
   defp from_nanoseconds(nanoseconds) do
-    seconds = div(nanoseconds, 1_000_000_000)
-    nanos = rem(nanoseconds, 1_000_000_000)
+    seconds = Integer.floor_div(nanoseconds, 1_000_000_000)
+    nanos = Integer.mod(nanoseconds, 1_000_000_000)
     new(seconds, nanos)
   end
 end
