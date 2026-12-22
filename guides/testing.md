@@ -1,12 +1,20 @@
 # Testing and benchmarks
 
-Run these commands from a checkout of the Glasgow repository.
+[GitHub Actions](https://github.com/c2bw/glasgow/actions/workflows/ci.yml)
+checks pull requests and pushes to `main`, `develop`, `release/**` and `hotfix/**`.
+The workflow uses Elixir 1.20.2, OTP 29 and stable Rust. It runs the offline
+suite and a separate integration test against a disposable Loki instance.
+No external Loki credentials are needed.
+
+Run the offline checks from a checkout of the Glasgow repository.
 
 ```sh
-mix deps.get
+mix deps.get --check-locked
+mix deps.unlock --check-unused
 mix format --check-formatted
-mix test
-mix docs
+MIX_ENV=prod mix compile --warnings-as-errors
+mix docs --warnings-as-errors
+mix test --warnings-as-errors
 ```
 
 The default suite uses mocks and a loopback HTTP server. The optional Loki test

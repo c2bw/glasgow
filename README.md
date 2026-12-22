@@ -1,5 +1,6 @@
 # Glasgow
 
+[![CI](https://github.com/c2bw/glasgow/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/c2bw/glasgow/actions/workflows/ci.yml)
 [![Hex](https://img.shields.io/hexpm/v/glasgow.svg)](https://hex.pm/packages/glasgow)
 [![HexDocs](https://img.shields.io/badge/docs-HexDocs-blue.svg)](https://hexdocs.pm/glasgow/)
 [![Elixir](https://img.shields.io/badge/Elixir-~%3E%201.20-663399.svg)](https://elixir-lang.org/)
