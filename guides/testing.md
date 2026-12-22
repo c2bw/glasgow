@@ -2,7 +2,7 @@
 
 [GitHub Actions](https://github.com/c2bw/glasgow/actions/workflows/ci.yml)
 checks pull requests and pushes to `main`, `develop`, `release/**` and `hotfix/**`.
-The matrix pairs Elixir 1.20.0 with OTP 28 and Elixir 1.20.2 with OTP 29.
+The matrix pairs Elixir 1.20.0 and OTP 28 with Loki 3.4.3, and Elixir 1.20.2 and OTP 29 with Loki 3.5.0.
 Both use stable Rust to build Snappyrex. Both run the offline suite with a
 90% line coverage threshold and integration tests against disposable Loki.
 The OTP 29 job also runs Credo and Dialyzer and uploads the HTML coverage report.
@@ -32,7 +32,7 @@ registers a real OTP handler, sends plain, report and format-string events,
 queries by structured metadata and checks isolation between tenants when
 `LOKI_ORG_ID` is set. The second verifies JSON streams across multiple tenants.
 The built-in formatter and the documented `Glasgow.send`, `Glasgow.flush` and
-`Glasgow.stats` functions are public interfaces. Buffer internals and generated
+`Glasgow.stats` functions are public interfaces. The same applies to `Glasgow.configure`, `Glasgow.replay`, `Glasgow.health` and `Glasgow.prometheus`. Buffer internals and generated
 Protobuf modules can change between releases.
 
 ## Run with disposable Loki
@@ -69,3 +69,18 @@ It counts completed batches, so retries do not increase that counter.
 It does not query Loki or measure search latency. The single-entry case runs
 first and can include connection setup. Repeat with representative messages,
 network latency and concurrency before tuning production settings.
+
+## Regression checks
+
+```sh
+MIX_ENV=test SOAK_SECONDS=300 mix run bench/regression.exs
+```
+
+The regression job compares median BEAM reductions for packing 1,000 entries
+into 8 KiB requests against encoding one large request on the same VM. A cost
+above four times the reference fails CI. It then uses concurrent producers
+and an in-process transport, draining each cycle. It checks all entries are
+accounted for and caps retained buffer heap and ETS growth at 4 MiB after
+garbage collection. This isolates queue behavior from network latency and
+does not measure total VM memory. CI runs a short check on changes and a
+five-minute check on the weekly schedule.

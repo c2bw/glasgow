@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.4](https://github.com/c2bw/glasgow/compare/v0.2.3...v0.2.4)
+
+### Added
+
+- Opt-in sampling, structured key masking, custom event sanitization and trace context capture.
+- Local health, Prometheus output, compression counters, runtime settings and a transport callback.
+- Optional file-backed buffering, dead letters and explicit replay for registered handlers.
+- Randomized queue and wire-format tests, network interruption tests and scheduled memory checks.
+
+### Changed
+
+- Pack size-limited requests using incremental Protobuf lengths and reuse encoded entries.
+- Split validation into delivery, HTTP, label and policy modules. CI now tests two Loki versions.
+
 ## [0.2.3](https://github.com/c2bw/glasgow/compare/v0.2.2...v0.2.3)
 
 ### Fixed

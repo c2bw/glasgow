@@ -85,4 +85,23 @@ defmodule Glasgow.HTTPTest do
     assert {:error, 503, _} = Glasgow.send(url, [{"app", "test"}], "hello", nil, max_retries: 0)
     Task.await(task)
   end
+
+  test "a severed connection retries against the recovering endpoint" do
+    {:ok, socket} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(socket)
+
+    task =
+      Task.async(fn ->
+        {:ok, client} = :gen_tcp.accept(socket, 3000)
+        {_, body} = read_request(client, "")
+        :ok = :gen_tcp.close(client)
+        {:ok, retry} = :gen_tcp.accept(socket, 3000)
+        {_, ^body} = read_request(retry, "")
+        :ok = :gen_tcp.send(retry, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+        :gen_tcp.close(retry)
+      end)
+
+    assert :ok = Glasgow.send("http://127.0.0.1:#{port}", [{"app", "test"}], "retry", nil, max_retries: 1)
+    Task.await(task)
+  end
 end

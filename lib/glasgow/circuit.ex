@@ -1,6 +1,16 @@
 defmodule Glasgow.Circuit do
   @moduledoc false
 
+  def status(q) do
+    states = :ets.match(q.counters, {{:circuit, :_, :_}, :_, :_, :"$1"}) |> List.flatten()
+
+    cond do
+      Enum.any?(states, &is_integer/1) -> :open
+      Enum.any?(states, &is_pid/1) -> :half_open
+      true -> :closed
+    end
+  end
+
   def run(_q, %{circuit_breaker: nil}, fun), do: fun.()
 
   def run(q, config, fun) do

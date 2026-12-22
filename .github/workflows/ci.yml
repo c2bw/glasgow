@@ -5,6 +5,8 @@ on:
     branches: [main, develop, 'release/**', 'hotfix/**']
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: '15 3 * * 1'
 
 permissions:
   contents: read
@@ -23,8 +25,10 @@ jobs:
         include:
           - otp: '28'
             elixir: '1.20.0'
+            loki: '3.4.3'
           - otp: '29'
             elixir: '1.20.2'
+            loki: '3.5.0'
 
     env:
       LOKI_URL: http://127.0.0.1:13101
@@ -54,7 +58,7 @@ jobs:
 
       - name: Start tenant-enabled Loki
         run: |
-          docker run --rm -d --name glasgow-ci -p 127.0.0.1:13101:3100 grafana/loki:3.5.0 \
+          docker run --rm -d --name glasgow-ci -p 127.0.0.1:13101:3100 grafana/loki:${{ matrix.loki }} \
             -config.file=/etc/loki/local-config.yaml -auth.enabled=true
 
       - name: Compile production build
@@ -85,6 +89,13 @@ jobs:
         run: |
           curl -fsS --retry 30 --retry-connrefused --retry-delay 2 --max-time 5 "$LOKI_URL/ready"
           mix test --only loki --warnings-as-errors
+
+      - name: Check packing cost and retained buffer memory
+        if: matrix.otp == '29'
+        env:
+          MIX_ENV: test
+          SOAK_SECONDS: ${{ github.event_name == 'schedule' && '300' || '10' }}
+        run: mix run bench/regression.exs
 
       - name: Show Loki logs on failure
         if: failure()

@@ -15,13 +15,15 @@ format strings from existing code. For a single synchronous push, use `Glasgow.s
 * Optionally bound payload sizes, enable a circuit breaker or emit JSON.
 * Group events into streams by level or metadata and route tenants through an explicit map.
 * Select structured metadata per entry and authenticate to hosted or multi-tenant Loki.
+* Optionally sample by level, mask sensitive keys and capture trace metadata.
+* [Recover persisted entries](guides/operations.md#disk-buffering-and-recovery) and inspect health with `Glasgow.health/0`.
 
 ## Installation
 
 Add the following entry to the dependency list in `mix.exs` and run `mix deps.get`.
 
 ```elixir
-{:glasgow, "~> 0.2.3"}
+{:glasgow, "~> 0.2.4"}
 ```
 
 Glasgow requires Elixir `~> 1.20`. Install Rust and Cargo on the build machine
@@ -90,7 +92,7 @@ flowchart LR
 By default, each handler queues up to 10,000 events and sends batches of up to
 100 with one worker. A one-second timer triggers partial batches. After buffer startup,
 logging processes reserve queue space directly in ETS without waiting for a worker
-reply. Workers handle formatting and network I/O.
+reply. Workers handle network I/O and, by default, formatting. Optional disk buffering moves formatting and file writes to the caller.
 
 **Delivery is best effort.** A full queue discards the oldest waiting entry by
 default. Crashes can lose queued events and retries can produce duplicates.

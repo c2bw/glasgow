@@ -20,24 +20,37 @@ defmodule Glasgow.Buffer do
     ArgumentError -> nil
   end
 
+  def replay(_, %{spool_dir: nil}, _), do: {:error, :disabled}
+  def replay(id, config, source), do: Glasgow.Spool.replay(lookup(id) || start(id), config, source)
+
   def enqueue(id, config, formatter, event) do
     q = lookup(id) || start(id)
 
-    case config.tenant_route do
-      nil ->
-        Queue.put(q, config, formatter, event)
+    with {:ok, routed} <- route(config, event),
+         {:ok, clean} <- Glasgow.Policy.apply_event(config, event) do
+      Glasgow.Spool.enqueue(q, routed, formatter, clean)
+    else
+      {:error, :sampled} ->
+        Queue.inc(q, :sampled, 1)
+        Queue.emit(q, :sample, %{count: 1}, %{level: event.level})
 
-      {field, routes} ->
-        with {:ok, value} <- Map.fetch(event.meta, field),
-             {:ok, org} <- Map.fetch(routes, value) do
-          Queue.put(q, %{config | org_id: org}, formatter, event)
-        else
-          _ -> Queue.drop(q, :tenant)
-        end
+      {:error, reason} ->
+        Queue.drop(q, reason)
     end
   catch
     kind, reason when kind == :exit or reason == :badarg or is_struct(reason, ArgumentError) ->
       :telemetry.execute([:glasgow, :drop], %{count: 1}, %{handler: id, reason: :unavailable})
+  end
+
+  defp route(%{tenant_route: nil} = c, _), do: {:ok, c}
+
+  defp route(%{tenant_route: {field, routes}} = c, event) do
+    with {:ok, key} <- Map.fetch(event.meta, field),
+         {:ok, org} <- Map.fetch(routes, key) do
+      {:ok, %{c | org_id: org}}
+    else
+      _ -> {:error, :tenant}
+    end
   end
 
   defp start(id) do

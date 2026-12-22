@@ -94,6 +94,10 @@ defmodule Glasgow.Queue do
   # Only reconcile when writers are quiescent. The revision prevents an
   # intervening reservation or eviction from being overwritten by our scan.
   def recover(q) do
+    for {key, pid} <- :ets.match_object(q.counters, {{:writing, :_}, :_}), not Process.alive?(pid) do
+      :ets.delete(q.counters, key)
+    end
+
     [snapshot] = :ets.lookup(q.counters, :size)
     writers = :ets.match_object(q.counters, {{:writer, :_}, :_})
 
@@ -166,7 +170,8 @@ defmodule Glasgow.Queue do
 
   def stats(q) do
     values =
-      for key <- [:in_flight, :delivered, :failed, :retries, :dropped], into: %{} do
+      for key <- [:in_flight, :delivered, :failed, :retries, :dropped, :sampled, :bytes, :compressed_bytes, :consecutive_failures],
+          into: %{} do
         {key, :ets.lookup_element(q.counters, key, 2, 0)}
       end
 
@@ -177,6 +182,11 @@ defmodule Glasgow.Queue do
         %{acc | delivered: acc.delivered + ok, failed: acc.failed + failed, dropped: acc.dropped + dropped}
       end)
 
-    Map.merge(depth(q), totals) |> Map.put(:last_success, :ets.lookup_element(q.counters, :last_success, 2, nil))
+    ratio = if totals.bytes > 0, do: totals.compressed_bytes / totals.bytes
+
+    Map.merge(depth(q), totals)
+    |> Map.put(:last_success, :ets.lookup_element(q.counters, :last_success, 2, nil))
+    |> Map.put(:compression_ratio, ratio)
+    |> Map.put(:circuit, Glasgow.Circuit.status(q))
   end
 end

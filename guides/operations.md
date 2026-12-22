@@ -145,7 +145,7 @@ Static labels, Snappyrex compression and the default retry count are unchanged.
 
 For applications moving from 0.1.x, follow these steps.
 
-1. Set the dependency to `{:glasgow, "~> 0.2.3"}` and run `mix deps.update glasgow`.
+1. Set the dependency to `{:glasgow, "~> 0.2.4"}` and run `mix deps.update glasgow`.
 2. Check the URL and label names against the [configuration reference](configuration.md).
    Remove duplicate labels and move credentials to `auth`.
 3. Allow for batching. Set `batch_size: 1` if a worker should start as soon as
@@ -154,3 +154,74 @@ For applications moving from 0.1.x, follow these steps.
    Loki, and the configured formatter controls the line text.
 5. Update tests and scripts to flush before reading back a log. Existing
    `Glasgow.send/3` and `Glasgow.send/4` calls remain synchronous.
+
+## Disk buffering and recovery
+
+Set `spool_dir` to a private absolute path on a persistent volume. Allocate a
+separate directory for each application instance. In this mode the logging
+caller formats the event and synchronously writes a single-entry Protobuf
+file before queue admission. This trades caller latency for recovery after a
+worker or application crash. With disk buffering disabled the normal worker
+performs formatting.
+
+```elixir
+%{
+  url: System.fetch_env!("LOKI_URL"),
+  labels: [{"app", "checkout"}],
+  spool_dir: "/var/lib/checkout/glasgow",
+  dead_letter: true
+}
+```
+
+After registering the handler, run recovery explicitly during startup or a
+quiet maintenance window.
+
+```elixir
+Glasgow.replay(:glasgow, :pending)
+```
+
+- A successful push removes the file. An interrupted or evicted entry can
+  remain pending even when memory queue metrics report a drop.
+- With `dead_letter: true`, a terminal failure or an entry too large for one
+  request moves to the dead-letter set. After addressing the cause, use
+  `Glasgow.replay(:glasgow, :dead)`. With the default `false` failures stay pending.
+- Replay snapshots files, flushes active work, then sends one record at a time.
+  It returns counts of delivered, failed and invalid records. Leave corrupt
+  files for inspection. Retry `{:error, :busy}` after concurrent writers finish.
+  Call replay from outside logging and delivery callbacks.
+- Only files matching the handler ID, base URL and current tenant destinations
+  are eligible. Restore the original routing settings to recover older files.
+  Replay uses current credentials and the already formatted content. New
+  redaction, sampling or formatting rules do not rewrite old files.
+
+**Storage boundaries.** The directory contains plaintext log data. Protect it
+with filesystem permissions and volume encryption. Use a disk quota, monitor
+free space and set a retention policy for pending, dead and abandoned temporary
+files. Memory queue limits do not bound disk usage. The library stores no
+handler configuration or HTTP credentials in the records. Secrets included in
+the log itself can still appear. Never share a directory between running nodes.
+
+A storage write failure drops the event with reason `:spool_write`. Finalization
+errors emit `[:glasgow, :storage]` with `reason: :finalize`. Interrupted writes
+can leave temporary files. Power loss, filesystem errors and lost acknowledgements
+can cause loss or duplicates. Replay is explicit and can repeat a successful
+request whose file was not removed.
+
+## Health, compression and metrics
+
+`Glasgow.health(:glasgow)` reports local state without contacting Loki.
+`:idle` means no buffer exists. `:degraded` indicates at least 90% queue use,
+a recent failed delivery without a subsequent success, or an open or probing
+circuit. Otherwise the status is `:healthy`. Check `last_success` as well when
+your application expects ongoing traffic.
+
+`Glasgow.stats/1` adds `sampled` (intentionally skipped entries), `bytes`,
+`compressed_bytes` and `compression_ratio` (compressed divided by original
+Protobuf bytes, nil before the first batch). These byte counts cover encoded
+batches, excluding transport retries and HTTP headers. Sampling emits
+`[:glasgow, :sample]` with `count` and metadata `handler` and `level`.
+
+Expose `Glasgow.prometheus(:glasgow)` as the body of an existing Prometheus
+scrape endpoint with content type `text/plain; version=0.0.4`. The function
+returns text for one handler. It starts no HTTP server. Counters reset on buffer
+restart. The handler ID is the only metric label.
