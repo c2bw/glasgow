@@ -95,13 +95,13 @@ defmodule Glasgow do
 
   @impl true
   def log(
-        %{level: lvl, msg: msg, meta: %{time: time} = meta},
+        %{level: lvl} = event,
         %{formatter: formatter, config: %{level: want_lvl, url: url, labels: labels, metadata: want_md}} = _
       ) do
     Logger.compare_levels(lvl, want_lvl)
     |> case do
       :lt -> :ok
-      _ -> Glasgow.Log.push(lvl, msg, time, formatter, url, labels, Glasgow.Helper.metadata(meta, want_md))
+      _ -> Glasgow.Log.push(event, formatter, url, labels, want_md)
     end
 
     :ok

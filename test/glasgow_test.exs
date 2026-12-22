@@ -26,7 +26,12 @@ defmodule GlasgowTest do
 
   setup_all do
     Mimic.stub(Req)
+    :ok
+  end
+
+  setup do
     :ok = :logger.add_handlers(:glasgow)
+    on_exit(fn -> :logger.remove_handler(:glasgow) end)
   end
 
   describe "logging" do
@@ -75,12 +80,6 @@ defmodule GlasgowTest do
   end
 
   describe "configuration" do
-    setup do
-      :ok = :logger.remove_handler(:glasgow)
-      :ok = :logger.add_handlers(:glasgow)
-      :ok
-    end
-
     test "setup correctly sets config values according to test.exs" do
       {:ok, handler_config} = :logger.get_handler_config(:glasgow)
       assert handler_config.config.level == :info
