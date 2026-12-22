@@ -1,10 +1,48 @@
 defmodule Glasgow do
-  @external_resource "README.md"
-  @moduledoc "README.md" |> File.read!() |> String.split("\n", parts: 2) |> List.last()
+  @moduledoc """
+  Forwards Elixir Logger events to Grafana Loki through an OTP handler.
+
+  Register the handler once at startup as described in the
+  [configuration guide](configuration.md). Each handler ID owns a bounded
+  queue. Workers format and send batches asynchronously. A full queue
+  discards the oldest waiting event by default.
+
+  Use `flush/2` to wait for queued work and `send/5` to push a single line
+  synchronously. See [operations](operations.md) for failure handling,
+  delivery guarantees and Telemetry.
+  """
+
+  @typedoc "A Loki stream label with a unique name and a string value."
+  @type label :: {String.t(), String.t()}
+
+  @typedoc "Unix microseconds, a datetime, or nil for the current time. Naive datetimes use UTC."
+  @type timestamp :: integer() | DateTime.t() | NaiveDateTime.t() | nil
+
+  @typedoc "HTTP and retry options for direct delivery."
+  @type send_option ::
+          {:org_id, String.t()}
+          | {:auth, {:basic | :bearer, String.t()}}
+          | {:headers, [{String.t(), String.t()}]}
+          | {:http_options, keyword()}
+          | {:max_retries, non_neg_integer()}
 
   @behaviour :logger_handler
 
-  @doc "Wait for queued deliveries and retries to finish. Delivery failures are reported separately."
+  @doc """
+  Requests immediate dispatch of pending events and waits for earlier work.
+
+  Defaults to handler `:glasgow` and a 15,000 ms timeout. Pass `:infinity`
+  to wait without a deadline. A timeout exits the caller. Delivery can continue.
+
+  Returns `:ok` when processing finishes or no buffer exists for the ID.
+  Failed deliveries also finish processing. Check Telemetry or `on_failure`
+  for the outcome. Calling this inside a delivery callback can deadlock.
+
+  ## Examples
+
+      Glasgow.flush()
+      Glasgow.flush(:audit, 30_000)
+  """
   @spec flush(atom(), timeout()) :: :ok
   def flush(id \\ :glasgow, timeout \\ 15_000), do: Glasgow.Buffer.flush(id, timeout)
 
@@ -68,17 +106,28 @@ defmodule Glasgow do
   end
 
   @doc """
-  Send a single entry to Loki.
+  Sends one line synchronously, bypassing Logger and the handler queue.
 
-  ## Parameters
+  Pass a base URL without the push path and a list of `t:label/0` pairs.
+  The optional `time` defaults to now. Integer values are Unix microseconds.
+  See `t:send_option/0` for the supported options.
 
-  * `base_url` - The base URL of the Loki server.
-  * `labels` - A list of labels to attach to the log entry.
-  * `msg` - The log message.
-  * `time` - A datetime or Unix microseconds. Defaults to the current time.
-  * `opts` - Optional `:org_id`, `:auth`, `:headers`, `:http_options` and `:max_retries`.
+  Returns `:ok` for HTTP 204 or `{:error, status, reason}` on failure.
+  Invalid configuration uses status 400 and transport failures use 500.
+  Transient failures can trigger retries, so the caller may block across
+  several attempts. Use `max_retries: 0` for a single attempt.
+
+  ## Examples
+
+      Glasgow.send("http://localhost:3100", [{"app", "checkout"}], "ready")
+
+      Glasgow.send("http://localhost:3100", [{"app", "checkout"}], "ready",
+        nil, org_id: "demo", max_retries: 0)
+
+      iex> Glasgow.send("invalid", [{"app", "checkout"}], "ready")
+      {:error, 400, "invalid url, expected an HTTP or HTTPS base URL"}
   """
-  @spec send(String.t(), list(), String.t(), DateTime.t() | NaiveDateTime.t() | integer() | nil, keyword()) ::
+  @spec send(String.t(), [label()], String.t(), timestamp(), [send_option()]) ::
           :ok | {:error, non_neg_integer(), term()}
   def send(base_url, labels, msg, time \\ nil, opts \\ []) when is_binary(base_url) and is_binary(msg) do
     settings = opts |> Map.new() |> Map.merge(%{url: base_url, labels: labels})
