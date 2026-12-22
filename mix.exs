@@ -40,7 +40,7 @@ defmodule Glasgow.MixProject do
     [
       name: "glasgow",
       source_url: @url,
-      files: ["lib", "mix.exs", "README.md", "LICENSE"],
+      files: ["lib", "mix.exs", "README.md", "guides", "CHANGELOG.md", "LICENSE"],
       licenses: ["MIT"],
       links: %{"GitHub" => @url}
     ]
@@ -50,9 +50,32 @@ defmodule Glasgow.MixProject do
     [
       main: "readme",
       name: "glasgow",
-      canonical: "http://hexdocs.pm/glasgow",
+      canonical: "https://hexdocs.pm/glasgow",
       source_url: @url,
-      extras: ["README.md", "LICENSE"]
+      source_ref: "v#{@version}",
+      extras: ["README.md", "guides/configuration.md", "guides/operations.md", "guides/testing.md", "CHANGELOG.md", "LICENSE"],
+      groups_for_extras: [Guides: ~r/^guides/],
+      before_closing_body_tag: &diagram/1
     ]
   end
+
+  defp diagram(:html) do
+    """
+    <script type="module">
+    async function renderDiagram() {
+      const code = document.querySelector("pre code.mermaid");
+      if (!code || code.dataset.loading) return;
+      code.dataset.loading = "true";
+      const {default: mermaid} = await import("https://cdn.jsdelivr.net/npm/mermaid@11.12.2/dist/mermaid.esm.min.mjs");
+      mermaid.initialize({startOnLoad: false, theme: "neutral"});
+      const {svg} = await mermaid.render("glasgow-delivery", code.textContent);
+      code.parentElement.outerHTML = svg;
+    }
+    window.addEventListener("exdoc:loaded", renderDiagram);
+    renderDiagram();
+    </script>
+    """
+  end
+
+  defp diagram(_), do: ""
 end
