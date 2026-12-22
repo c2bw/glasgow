@@ -1,7 +1,7 @@
 defmodule Glasgow.MixProject do
   use Mix.Project
 
-  @version "0.1.4"
+  @version "0.2.1"
   @url "https://github.com/c2bw/glasgow"
 
   def project do

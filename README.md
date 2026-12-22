@@ -9,7 +9,7 @@ The package can be installed by adding `glasgow` to your list of dependencies in
 ```elixir
 def deps do
   [
-    {:glasgow, "~> 0.1.3"}
+    {:glasgow, "~> 0.2.1"}
   ]
 end
 ```
