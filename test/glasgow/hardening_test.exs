@@ -227,4 +227,115 @@ defmodule Glasgow.HardeningTest do
     assert :ok = Glasgow.Buffer.remove(:hardening)
     assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, 500
   end
+
+  test "a stale success cannot close a newer open circuit" do
+    q = Glasgow.Queue.new(:stale)
+    c = handler(circuit_breaker: %{threshold: 1, cooldown: 60_000}).config
+    parent = self()
+
+    old =
+      Task.async(fn ->
+        Glasgow.Circuit.run(q, c, fn ->
+          send(parent, :started)
+
+          receive do
+            :finish -> :ok
+          end
+        end)
+      end)
+
+    assert_receive :started
+    assert {:error, 500, _} = Glasgow.Circuit.run(q, c, fn -> {:error, 500, "offline"} end)
+    send(old.pid, :finish)
+    assert :ok = Task.await(old)
+    assert {:error, 503, {:circuit, :open}} = Glasgow.Circuit.run(q, c, fn -> flunk("stale success") end)
+  end
+
+  test "timed out and dead flush callers leave no waiters" do
+    parent = self()
+
+    Mimic.stub(Req, :post, fn _ ->
+      send(parent, {:worker, self()})
+      Process.sleep(:infinity)
+    end)
+
+    log(handler(batch_size: 1), "one")
+    assert_receive {:worker, pid}, 1000
+    [{buffer, _}] = Registry.lookup(Glasgow.Registry, :hardening)
+
+    for _ <- 1..10 do
+      assert catch_exit(Glasgow.flush(:hardening, 1))
+    end
+
+    assert :sys.get_state(buffer).waiters == %{}
+    caller = spawn(fn -> Glasgow.flush(:hardening, :infinity) end)
+    wait_for_count(buffer, 1, 100)
+    Process.exit(caller, :kill)
+    wait_for_count(buffer, 0, 100)
+    Process.exit(pid, :kill)
+    Glasgow.flush(:hardening)
+  end
+
+  defp wait_for_count(pid, count, remaining) do
+    if map_size(:sys.get_state(pid).waiters) != count do
+      assert remaining > 0
+      Process.sleep(5)
+      wait_for_count(pid, count, remaining - 1)
+    end
+  end
+
+  test "partial formatting and worker death count each input once" do
+    parent = self()
+
+    Mimic.stub(Req, :post, fn _ ->
+      send(parent, {:worker, self()})
+      Process.sleep(:infinity)
+    end)
+
+    h = handler(batch_size: 2, labels: [{"region", {:metadata, :region}}])
+    log(h, "missing region")
+    log(h, "good", %{region: "eu"})
+    assert_receive {:worker, pid}, 1000
+    assert %{dropped: 1} = Glasgow.stats(:hardening)
+    Process.exit(pid, :kill)
+    Glasgow.flush(:hardening)
+    assert %{dropped: 2, delivered: 0, failed: 0} = Glasgow.stats(:hardening)
+  end
+
+  test "shutdown counts only the unfinished part of a split batch" do
+    Mimic.expect(Req, :post, fn _ -> {:ok, %Req.Response{status: 204}} end)
+    Mimic.expect(Req, :post, fn _ -> Process.sleep(:infinity) end)
+    :telemetry.attach(:shutdown_count, [:glasgow, :drop], &__MODULE__.observe/4, self())
+    on_exit(fn -> :telemetry.detach(:shutdown_count) end)
+    h = handler(max_batch_bytes: 50, shutdown_timeout: 100)
+    log(h, "abc")
+    log(h, "def")
+    Glasgow.Buffer.remove(:hardening)
+    assert_received {:shutdown_timeout, 1}
+  end
+
+  def observe(_, m, %{handler: :hardening, reason: reason}, pid), do: send(pid, {reason, m.count})
+  def observe(_, _, _, _), do: :ok
+
+  test "reconciles an abandoned reservation and a lost dispatcher wake-up" do
+    h = handler(batch_size: 1, max_buffer_bytes: 10_000)
+    log(h, "first")
+    Glasgow.flush(:hardening)
+    [{pid, q}] = Registry.lookup(Glasgow.Registry, :hardening)
+
+    {writer, ref} =
+      spawn_monitor(fn ->
+        :ets.insert(q.counters, {{:writer, make_ref()}, self()})
+        :ets.update_counter(q.counters, :size, [{2, 2}, {3, 200}, {4, 2}])
+        event = %{level: :info, msg: {:string, "second"}, meta: %{time: System.system_time(:microsecond)}}
+        :ets.insert(q.events, {Glasgow.Queue.marker(), 100, {h.config, h.formatter, event}})
+        :ets.insert(q.counters, {:wake})
+      end)
+
+    assert_receive {:DOWN, ^ref, :process, ^writer, :normal}
+    send(pid, :recover)
+    assert_receive {:post, _, [%{entries: [%{line: "second"}]}], _}, 1000
+    Glasgow.flush(:hardening)
+    assert %{queued: 0, queued_bytes: 0, delivered: 2} = Glasgow.stats(:hardening)
+  end
 end

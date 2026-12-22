@@ -1,53 +1,56 @@
 defmodule Glasgow.Circuit do
   @moduledoc false
 
-  # Failures are isolated by endpoint and tenant. Only one worker probes after cooldown.
   def run(_q, %{circuit_breaker: nil}, fun), do: fun.()
 
-  def run(q, c, fun) do
-    key = {:circuit, c.url, c.org_id}
+  def run(q, config, fun) do
+    key = {:circuit, config.url, config.org_id}
     table = q.counters
+    :ets.insert_new(table, {key, 0, 0, :closed})
 
-    if permit?(table, key) do
-      result = fun.()
+    case admit(table, key) do
+      :open ->
+        {:error, 503, {:circuit, :open}}
 
-      case result do
-        :ok -> :ets.delete(table, key)
-        {:error, _, _} -> failed(table, key, c.circuit_breaker)
-      end
-
-      result
-    else
-      {:error, 503, {:circuit, :open}}
+      {:ok, generation} ->
+        result = fun.()
+        finish(table, key, generation, result, config.circuit_breaker)
+        result
     end
   end
 
-  defp permit?(table, key) do
+  defp admit(table, key) do
+    [{_, generation, failures, state} = row] = :ets.lookup(table, key)
+
+    cond do
+      state == :closed -> {:ok, generation}
+      blocked?(state) -> :open
+      replace(table, row, {key, generation + 1, failures, self()}) -> {:ok, generation + 1}
+      true -> admit(table, key)
+    end
+  end
+
+  defp blocked?(owner) when is_pid(owner), do: Process.alive?(owner)
+  defp blocked?(until), do: System.monotonic_time(:millisecond) < until
+
+  # Requests may finish out of order. An open circuit and each recovery probe
+  # invalidate all earlier permissions, including those held by slow successes.
+  defp finish(table, key, generation, result, opts) do
     case :ets.lookup(table, key) do
-      [] ->
-        true
+      [{_, ^generation, failures, state} = row] ->
+        next =
+          cond do
+            result == :ok -> {key, generation, 0, :closed}
+            state == :closed and failures + 1 < opts.threshold -> {key, generation, failures + 1, :closed}
+            true -> {key, generation + 1, failures + 1, System.monotonic_time(:millisecond) + opts.cooldown}
+          end
 
-      [{_, _, nil}] ->
-        true
+        unless replace(table, row, next), do: finish(table, key, generation, result, opts)
 
-      [{_, _, owner} = row] when is_pid(owner) ->
-        not Process.alive?(owner) and claim_probe(table, row)
-
-      [{_, _, until} = row] ->
-        System.monotonic_time(:millisecond) >= until and claim_probe(table, row)
+      _ ->
+        :ok
     end
   end
 
-  # A killed worker cannot release its probe. Its successor can claim the stale row.
-  defp claim_probe(table, {key, n, _} = row) do
-    :ets.select_replace(table, [{row, [], [{:const, {key, n, self()}}]}]) == 1
-  end
-
-  defp failed(table, key, opts) do
-    failures = :ets.update_counter(table, key, {2, 1}, {key, 0, nil})
-
-    if failures >= opts.threshold do
-      :ets.insert(table, {key, failures, System.monotonic_time(:millisecond) + opts.cooldown})
-    end
-  end
+  defp replace(table, row, next), do: :ets.select_replace(table, [{row, [], [{:const, next}]}]) == 1
 end

@@ -6,11 +6,22 @@ defmodule Glasgow.Queue do
   def new(id) do
     events = :ets.new(:events, [:ordered_set, :public])
     counters = :ets.new(:counters, [:set, :public, write_concurrency: true])
-    :ets.insert(counters, {:size, 0, 0})
+    :ets.insert(counters, {:size, 0, 0, 0})
     %{id: id, events: events, counters: counters, owner: self()}
   end
 
   def put(q, config, formatter, event) do
+    writer = {:writer, make_ref()}
+    :ets.insert(q.counters, {writer, self()})
+
+    try do
+      admit(q, config, formatter, event)
+    after
+      :ets.delete(q.counters, writer)
+    end
+  end
+
+  defp admit(q, config, formatter, event) do
     item = {config, formatter, event}
     bytes = if config.max_buffer_bytes == :infinity, do: 0, else: :erlang.external_size(item)
     :ets.insert(q.counters, {:limits, config.max_buffer_size, config.max_buffer_bytes, config.shutdown_timeout})
@@ -46,7 +57,7 @@ defmodule Glasgow.Queue do
 
   defp reserve(q, c, bytes) do
     guards = [{:<, :"$1", c.max_buffer_size}, {:"=<", {:+, :"$2", bytes}, c.max_buffer_bytes}]
-    update = [{{:size, :"$1", :"$2"}, guards, [{{:size, {:+, :"$1", 1}, {:+, :"$2", bytes}}}]}]
+    update = [{{:size, :"$1", :"$2", :"$3"}, guards, [{{:size, {:+, :"$1", 1}, {:+, :"$2", bytes}, {:+, :"$3", 1}}}]}]
 
     cond do
       :ets.select_replace(q.counters, update) == 1 -> true
@@ -69,7 +80,7 @@ defmodule Glasgow.Queue do
   def take(q, key) do
     case :ets.take(q.events, key) do
       [{_, bytes, item}] ->
-        :ets.update_counter(q.counters, :size, [{2, -1}, {3, -bytes}])
+        :ets.update_counter(q.counters, :size, [{2, -1}, {3, -bytes}, {4, 1}])
         item
 
       [] ->
@@ -79,9 +90,54 @@ defmodule Glasgow.Queue do
 
   def first(q), do: :ets.first_lookup(q.events)
 
+  # A producer can be killed between reserving, inserting and notifying.
+  # Only reconcile when writers are quiescent. The revision prevents an
+  # intervening reservation or eviction from being overwritten by our scan.
+  def recover(q) do
+    [snapshot] = :ets.lookup(q.counters, :size)
+    writers = :ets.match_object(q.counters, {{:writer, :_}, :_})
+
+    if writers != [] and Enum.all?(writers, fn {_, pid} -> not Process.alive?(pid) end) do
+      {count, bytes} = :ets.foldl(fn {_, size, _}, {n, sum} -> {n + 1, sum + size} end, {0, 0}, q.events)
+      next = {:size, count, bytes, elem(snapshot, 3) + 1}
+
+      reconcile(q, writers, snapshot, next)
+    end
+  end
+
+  defp reconcile(q, writers, snapshot, next) do
+    if :ets.select_replace(q.counters, [{snapshot, [], [{:const, next}]}]) == 1 do
+      for {key, _} <- writers, do: :ets.delete(q.counters, key)
+      :ets.delete(q.counters, :wake)
+    end
+  end
+
+  # Keep terminal outcomes with the worker until DOWN. This is one atomic
+  # write per outcome, so a kill cannot separate progress from accounting.
+  def inc(%{worker: pid} = q, key, n) when key in [:delivered, :failed, :dropped] do
+    field = Map.fetch!(%{delivered: 2, failed: 3, dropped: 4}, key)
+    :ets.update_counter(q.counters, {:progress, pid}, {field, n}, {{:progress, pid}, 0, 0, 0})
+  end
+
   def inc(q, key, amount), do: :ets.update_counter(q.counters, key, amount, {key, 0})
 
-  def drop(q, reason, count \\ 1) do
+  def finish_worker(q, pid, count, reason) do
+    {ok, failed, dropped} =
+      case :ets.take(q.counters, {:progress, pid}) do
+        [{_, ok, failed, dropped}] -> {ok, failed, dropped}
+        [] -> {0, 0, 0}
+      end
+
+    inc(q, :delivered, ok)
+    inc(q, :failed, failed)
+    inc(q, :dropped, dropped)
+    drop(q, reason, count - ok - failed - dropped)
+  end
+
+  def drop(q, reason, count \\ 1)
+  def drop(_, _, 0), do: :ok
+
+  def drop(q, reason, count) do
     inc(q, :dropped, count)
     emit(q, :drop, %{count: count}, %{reason: reason})
   end
@@ -97,7 +153,7 @@ defmodule Glasgow.Queue do
   end
 
   defp depth(q) do
-    [{:size, count, bytes}] = :ets.lookup(q.counters, :size)
+    [{:size, count, bytes, _}] = :ets.lookup(q.counters, :size)
 
     {capacity, limit} =
       case :ets.lookup(q.counters, :limits) do
@@ -114,6 +170,13 @@ defmodule Glasgow.Queue do
         {key, :ets.lookup_element(q.counters, key, 2, 0)}
       end
 
-    Map.merge(depth(q), values) |> Map.put(:last_success, :ets.lookup_element(q.counters, :last_success, 2, nil))
+    pending = :ets.match_object(q.counters, {{:progress, :_}, :_, :_, :_})
+
+    totals =
+      Enum.reduce(pending, values, fn {_, ok, failed, dropped}, acc ->
+        %{acc | delivered: acc.delivered + ok, failed: acc.failed + failed, dropped: acc.dropped + dropped}
+      end)
+
+    Map.merge(depth(q), totals) |> Map.put(:last_success, :ets.lookup_element(q.counters, :last_success, 2, nil))
   end
 end

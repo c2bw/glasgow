@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.3](https://github.com/c2bw/glasgow/compare/v0.2.2...v0.2.3)
+
+### Fixed
+
+- Ignore stale circuit outcomes after opening or claiming a recovery probe.
+- Account for completed entries when a worker dies or shutdown interrupts a batch.
+- Remove timed-out and terminated flush callers while delivery is stalled.
+- Recover abandoned queue reservations and missed wake-ups after producer exits.
+
 ## [0.2.2](https://github.com/c2bw/glasgow/compare/v0.2.1...v0.2.2)
 
 ### Added

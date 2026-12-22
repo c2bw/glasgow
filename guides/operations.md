@@ -145,7 +145,7 @@ Static labels, Snappyrex compression and the default retry count are unchanged.
 
 For applications moving from 0.1.x, follow these steps.
 
-1. Set the dependency to `{:glasgow, "~> 0.2.2"}` and run `mix deps.update glasgow`.
+1. Set the dependency to `{:glasgow, "~> 0.2.3"}` and run `mix deps.update glasgow`.
 2. Check the URL and label names against the [configuration reference](configuration.md).
    Remove duplicate labels and move credentials to `auth`.
 3. Allow for batching. Set `batch_size: 1` if a worker should start as soon as

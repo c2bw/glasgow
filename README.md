@@ -21,7 +21,7 @@ format strings from existing code. For a single synchronous push, use `Glasgow.s
 Add the following entry to the dependency list in `mix.exs` and run `mix deps.get`.
 
 ```elixir
-{:glasgow, "~> 0.2.2"}
+{:glasgow, "~> 0.2.3"}
 ```
 
 Glasgow requires Elixir `~> 1.20`. Install Rust and Cargo on the build machine
