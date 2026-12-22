@@ -52,6 +52,8 @@ defmodule GlasgowTest do
         {:ok, %Req.Response{status: 204}}
       end)
 
+      # The test handler selects :test in config/test.exs.
+      # credo:disable-for-next-line Credo.Check.Warning.MissedMetadataKeyInLoggerConfig
       Logger.metadata(test: metadata_input)
       Logger.info(input)
       assert :ok = Glasgow.flush()
@@ -80,7 +82,7 @@ defmodule GlasgowTest do
     test "correctly change config values" do
       :ok =
         :logger.set_handler_config(:glasgow, %{
-          config: %{level: :debug, metadata: [], url: "http://test:3100", labels: []},
+          config: %{level: :debug, metadata: [], url: "http://test:3100", labels: [{"app", "test"}]},
           formatter: Logger.Formatter.new()
         })
 
@@ -88,7 +90,7 @@ defmodule GlasgowTest do
       assert handler_config.config.level == :debug
       assert handler_config.config.metadata == []
       assert handler_config.config.url == "http://test:3100"
-      assert handler_config.config.labels == []
+      assert handler_config.config.labels == [{"app", "test"}]
     end
 
     test "validation: url" do
@@ -108,12 +110,18 @@ defmodule GlasgowTest do
 
     test "validation: metadata" do
       {:error, reason} =
-        :logger.set_handler_config(:glasgow, %{config: %{url: "http://test", metadata: :fail}, formatter: Logger.Formatter.new()})
+        :logger.set_handler_config(:glasgow, %{
+          config: %{url: "http://test", labels: [{"app", "test"}], metadata: :fail},
+          formatter: Logger.Formatter.new()
+        })
 
       assert reason =~ "metadata must be a list of atoms or :all"
 
       res =
-        :logger.set_handler_config(:glasgow, %{config: %{url: "http://test", metadata: :all}, formatter: Logger.Formatter.new()})
+        :logger.set_handler_config(:glasgow, %{
+          config: %{url: "http://test", labels: [{"app", "test"}], metadata: :all},
+          formatter: Logger.Formatter.new()
+        })
 
       assert :ok == res
       {:ok, handler_config} = :logger.get_handler_config(:glasgow)
@@ -121,7 +129,7 @@ defmodule GlasgowTest do
 
       res =
         :logger.set_handler_config(:glasgow, %{
-          config: %{url: "http://test", metadata: [:one, :two]},
+          config: %{url: "http://test", labels: [{"app", "test"}], metadata: [:one, :two]},
           formatter: Logger.Formatter.new()
         })
 

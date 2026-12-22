@@ -18,6 +18,17 @@ defmodule Glasgow.Loki.ClientTest do
     end
   end
 
+  test "distinguishes HTTP 500 from transport and client failures" do
+    Mimic.expect(Req, :post, fn _ -> {:ok, %Req.Response{status: 500, body: "failed"}} end)
+    Mimic.expect(Req, :post, fn _ -> {:error, %Req.TransportError{reason: :timeout}} end)
+    Mimic.expect(Req, :post, fn _ -> {:error, :configuration} end)
+    assert {:error, 500, "failed"} = Client.push(%PushRequest{}, @base_url)
+    assert {:error, 500, {:transport, :timeout}} = Client.push(%PushRequest{}, @base_url)
+    assert {:error, 500, {:client, :configuration}} = Client.push(%PushRequest{}, @base_url)
+    Mimic.expect(Req, :get, fn _ -> {:error, %Req.TransportError{reason: :closed}} end)
+    assert {:error, 500, {:transport, :closed}} = Client.ready(@base_url)
+  end
+
   describe "push/3" do
     setup do
       {:ok, request: %PushRequest{}}

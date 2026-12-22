@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop, 'release/**', 'hotfix/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - otp: '28'
+            elixir: '1.20.0'
+          - otp: '29'
+            elixir: '1.20.2'
+
+    env:
+      LOKI_URL: http://127.0.0.1:13101
+      LOKI_ORG_ID: glasgow
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ matrix.otp }}
+          elixir-version: ${{ matrix.elixir }}
+
+      - name: Select stable Rust for Snappyrex
+        run: rustup default stable
+
+      - name: Check locked dependencies
+        run: |
+          mix deps.get --check-locked
+          mix deps.unlock --check-unused
+          mix hex.audit
+
+      - name: Check formatting
+        run: mix format --check-formatted
+
+      - name: Start tenant-enabled Loki
+        run: |
+          docker run --rm -d --name glasgow-ci -p 127.0.0.1:13101:3100 grafana/loki:3.5.0 \
+            -config.file=/etc/loki/local-config.yaml -auth.enabled=true
+
+      - name: Compile production build
+        run: MIX_ENV=prod mix compile --warnings-as-errors
+
+      - name: Build documentation
+        run: mix docs --warnings-as-errors
+
+      - name: Check code quality
+        if: matrix.otp == '29'
+        run: mix credo
+
+      - name: Run offline tests and enforce coverage
+        run: mix test --cover --warnings-as-errors
+
+      - name: Upload coverage report
+        if: always() && matrix.otp == '29'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: cover/
+
+      - name: Check types
+        if: matrix.otp == '29'
+        run: mix dialyzer
+
+      - name: Verify live Loki delivery and tenant isolation
+        run: |
+          curl -fsS --retry 30 --retry-connrefused --retry-delay 2 --max-time 5 "$LOKI_URL/ready"
+          mix test --only loki --warnings-as-errors
+
+      - name: Show Loki logs on failure
+        if: failure()
+        run: docker logs --tail 100 glasgow-ci 2>&1 || true

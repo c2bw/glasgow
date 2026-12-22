@@ -1,5 +1,6 @@
 # Glasgow
 
+[![CI](https://github.com/c2bw/glasgow/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/c2bw/glasgow/actions/workflows/ci.yml)
 [![Hex](https://img.shields.io/hexpm/v/glasgow.svg)](https://hex.pm/packages/glasgow)
 [![HexDocs](https://img.shields.io/badge/docs-HexDocs-blue.svg)](https://hexdocs.pm/glasgow/)
 [![Elixir](https://img.shields.io/badge/Elixir-~%3E%201.20-663399.svg)](https://elixir-lang.org/)
@@ -10,7 +11,9 @@ Attach it as an OTP handler to forward ordinary messages, structured reports and
 format strings from existing code. For a single synchronous push, use `Glasgow.send/3`.
 
 * Batch events in a bounded queue and send Snappy-compressed Protobuf requests.
-* Set retry and overflow policies and observe failures through Telemetry.
+* Inspect delivery with `Glasgow.stats/0` and Telemetry.
+* Optionally bound payload sizes, enable a circuit breaker or emit JSON.
+* Group events into streams by level or metadata and route tenants through an explicit map.
 * Select structured metadata per entry and authenticate to hosted or multi-tenant Loki.
 
 ## Installation
@@ -18,7 +21,7 @@ format strings from existing code. For a single synchronous push, use `Glasgow.s
 Add the following entry to the dependency list in `mix.exs` and run `mix deps.get`.
 
 ```elixir
-{:glasgow, "~> 0.2.1"}
+{:glasgow, "~> 0.2.2"}
 ```
 
 Glasgow requires Elixir `~> 1.20`. Install Rust and Cargo on the build machine
@@ -85,8 +88,9 @@ flowchart LR
 ```
 
 By default, each handler queues up to 10,000 events and sends batches of up to
-100 with one worker. A one-second timer triggers partial batches. The logging
-process waits for queue admission. Workers handle formatting and network I/O.
+100 with one worker. A one-second timer triggers partial batches. After buffer startup,
+logging processes reserve queue space directly in ETS without waiting for a worker
+reply. Workers handle formatting and network I/O.
 
 **Delivery is best effort.** A full queue discards the oldest waiting entry by
 default. Crashes can lose queued events and retries can produce duplicates.

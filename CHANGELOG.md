@@ -1,6 +1,26 @@
 # Changelog
 
-## Unreleased
+## [0.2.2](https://github.com/c2bw/glasgow/compare/v0.2.1...v0.2.2)
+
+### Added
+
+- Optional queue, batch and line byte limits, configurable shutdown timeout,
+  per-tenant circuit breakers and runtime statistics.
+- JSON formatting, dynamic labels, multi-stream pushes and tenant allowlists.
+- Queue, batch, retry and flush Telemetry. CI now runs compatibility, dependency,
+  coverage and static analysis checks.
+
+### Changed
+
+- Handler admission reserves space in ETS without waiting for the dispatcher.
+- Unknown options and empty label lists now return errors. Transport errors
+  include a tagged reason. See [migration notes](guides/operations.md#patch-upgrade).
+
+### Fixed
+
+- Avoid reporting a timeout drop for a queued event that can still be sent.
+
+## [0.2.1](https://github.com/c2bw/glasgow/compare/v0.2.0...v0.2.1)
 
 ### Changed
 

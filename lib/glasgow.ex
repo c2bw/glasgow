@@ -46,6 +46,20 @@ defmodule Glasgow do
   @spec flush(atom(), timeout()) :: :ok
   def flush(id \\ :glasgow, timeout \\ 15_000), do: Glasgow.Buffer.flush(id, timeout)
 
+  @doc """
+  Returns a snapshot of a handler's local buffer, or `nil` before startup.
+
+  `queued` and `capacity` count waiting events. `queued_bytes` is an estimate
+  available when `max_buffer_bytes` is enabled. `in_flight` counts active
+  workers. `delivered`, `failed` and `dropped` count entries, while `retries`
+  counts additional HTTP attempts. `last_success` is a UTC datetime or `nil`.
+
+  These counters reset when the buffer restarts. Concurrent changes may be
+  visible between fields. See the [operations guide](operations.md).
+  """
+  @spec stats(atom()) :: map() | nil
+  def stats(id \\ :glasgow), do: Glasgow.Buffer.stats(id)
+
   @impl true
   def log(%{level: level} = event, %{formatter: formatter, config: config} = handler) do
     unless Process.get(:glasgow_internal) || Logger.compare_levels(level, config.level) == :lt do
@@ -85,6 +99,15 @@ defmodule Glasgow do
     end
   end
 
+  defp valid_json_options?(%{metadata: keys} = opts) when map_size(opts) == 1 and is_list(keys), do: Enum.all?(keys, &is_atom/1)
+  defp valid_json_options?(opts), do: opts == %{}
+
+  defp validate_formatter(%{formatter: {Glasgow.JSONFormatter, opts}} = handler_config) do
+    if valid_json_options?(opts),
+      do: {:ok, handler_config},
+      else: {:error, "JSON formatter expects a map with optional metadata keys"}
+  end
+
   defp validate_formatter(handler_config) do
     handler_config
     |> Map.get(:formatter, nil)
@@ -113,7 +136,9 @@ defmodule Glasgow do
   See `t:send_option/0` for the supported options.
 
   Returns `:ok` for HTTP 204 or `{:error, status, reason}` on failure.
-  Invalid configuration uses status 400 and transport failures use 500.
+  Invalid configuration uses status 400. Transport failures return
+  `{:error, 500, {:transport, reason}}` and other client errors use
+  `{:error, 500, {:client, error}}`. HTTP errors retain their response body.
   Transient failures can trigger retries, so the caller may block across
   several attempts. Use `max_retries: 0` for a single attempt.
 
@@ -130,18 +155,27 @@ defmodule Glasgow do
   @spec send(String.t(), [label()], String.t(), timestamp(), [send_option()]) ::
           :ok | {:error, non_neg_integer(), term()}
   def send(base_url, labels, msg, time \\ nil, opts \\ []) when is_binary(base_url) and is_binary(msg) do
+    if Keyword.keyword?(opts) do
+      send_line(base_url, labels, msg, time, opts)
+    else
+      {:error, 400, "expected a keyword list of send options"}
+    end
+  end
+
+  defp send_line(base_url, labels, msg, time, opts) do
     settings = opts |> Map.new() |> Map.merge(%{url: base_url, labels: labels})
 
-    case Glasgow.Configuration.validate_and_set(settings) do
-      {:ok, config} ->
-        timestamp = if is_nil(time), do: Glasgow.Timestamp.now(), else: Glasgow.Timestamp.from(time)
+    with :ok <- Glasgow.Configuration.known_keys(Keyword.keys(opts), [:org_id, :auth, :headers, :http_options, :max_retries]),
+         {:ok, config} <- Glasgow.Configuration.validate_and_set(settings),
+         true <- Enum.all?(labels, fn {_, value} -> is_binary(value) end) do
+      timestamp = if is_nil(time), do: Glasgow.Timestamp.now(), else: Glasgow.Timestamp.from(time)
 
-        Glasgow.Loki.Request.entry(msg, timestamp)
-        |> Glasgow.Loki.Request.from_entry(labels)
-        |> Glasgow.Loki.Client.push(base_url, Glasgow.Configuration.client_options(config))
-
-      {:error, reason} ->
-        {:error, 400, reason}
+      Glasgow.Loki.Request.entry(msg, timestamp)
+      |> Glasgow.Loki.Request.from_entry(labels)
+      |> Glasgow.Loki.Client.push(base_url, Glasgow.Configuration.client_options(config))
+    else
+      false -> {:error, 400, "direct sends require string label values"}
+      {:error, reason} -> {:error, 400, reason}
     end
   end
 end

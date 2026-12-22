@@ -1,38 +1,69 @@
 defmodule Glasgow.Buffer do
   @moduledoc false
-  use GenServer, restart: :transient, shutdown: 15_000
+  use GenServer, restart: :transient, shutdown: :infinity
+  alias Glasgow.Queue
 
-  defstruct [:id, :timer, queue: :queue.new(), size: 0, seq: 0, due: 0, tasks: %{}, waiters: []]
+  defstruct [:queue, :timer, due: 0, tasks: %{}, waiters: []]
 
-  def start_link(id), do: GenServer.start_link(__MODULE__, id, name: name(id))
-  defp name(id), do: {:via, Registry, {Glasgow.Registry, id}}
+  def start_link(id), do: GenServer.start_link(__MODULE__, id)
+
+  defp lookup(id) do
+    case Registry.lookup(Glasgow.Registry, id) do
+      [{_, q}] -> q
+      [] -> nil
+    end
+  end
+
+  def stats(id) do
+    if q = lookup(id), do: Queue.stats(q)
+  rescue
+    ArgumentError -> nil
+  end
 
   def enqueue(id, config, formatter, event) do
-    if !Process.whereis(Glasgow.Registry), do: exit(:noproc)
-    pid = GenServer.whereis(name(id)) || start(id)
-    GenServer.call(pid, {:enqueue, config, formatter, event})
+    q = lookup(id) || start(id)
+
+    case config.tenant_route do
+      nil ->
+        Queue.put(q, config, formatter, event)
+
+      {field, routes} ->
+        with {:ok, value} <- Map.fetch(event.meta, field),
+             {:ok, org} <- Map.fetch(routes, value) do
+          Queue.put(q, %{config | org_id: org}, formatter, event)
+        else
+          _ -> Queue.drop(q, :tenant)
+        end
+    end
   catch
-    :exit, _ -> drop(id, :unavailable)
+    kind, reason when kind == :exit or reason == :badarg or is_struct(reason, ArgumentError) ->
+      :telemetry.execute([:glasgow, :drop], %{count: 1}, %{handler: id, reason: :unavailable})
   end
 
   defp start(id) do
     case DynamicSupervisor.start_child(Glasgow.Buffers, {__MODULE__, id}) do
-      {:ok, pid} -> pid
-      {:error, {:already_started, pid}} -> pid
+      {:ok, _} -> lookup(id)
+      {:error, {:already_registered, _}} -> lookup(id)
       {:error, reason} -> exit(reason)
-    end
+    end || exit(:noproc)
   end
 
   def flush(id, timeout) do
-    case GenServer.whereis(name(id)) do
-      nil -> :ok
-      pid -> GenServer.call(pid, :flush, timeout)
+    started = System.monotonic_time()
+
+    if q = lookup(id) do
+      GenServer.call(q.owner, {:flush, Queue.marker()}, timeout)
+      Queue.emit(q, :flush, %{duration: System.monotonic_time() - started})
     end
+
+    :ok
   end
 
   def remove(id) do
-    if Process.whereis(Glasgow.Registry) do
-      if pid = GenServer.whereis(name(id)), do: DynamicSupervisor.terminate_child(Glasgow.Buffers, pid)
+    q = Process.whereis(Glasgow.Registry) && lookup(id)
+
+    if q do
+      DynamicSupervisor.terminate_child(Glasgow.Buffers, q.owner)
     end
 
     :ok
@@ -42,68 +73,60 @@ defmodule Glasgow.Buffer do
   def init(id) do
     Process.flag(:trap_exit, true)
     Process.put(:glasgow_internal, true)
-    {:ok, %__MODULE__{id: id}}
+    q = Queue.new(id)
+
+    case Registry.register(Glasgow.Registry, id, q) do
+      {:ok, _} -> {:ok, %__MODULE__{queue: q}}
+      {:error, reason} -> {:stop, reason}
+    end
   end
 
   @impl true
-  def handle_call({:enqueue, config, formatter, event}, _from, state) do
-    state =
-      cond do
-        state.size < config.max_buffer_size ->
-          insert(state, config, formatter, event)
-
-        config.overflow == :drop_newest ->
-          drop(state.id, :drop_newest)
-          state
-
-        true ->
-          drop(state.id, :drop_oldest)
-          insert(%{state | queue: :queue.drop(state.queue), size: state.size - 1}, config, formatter, event)
-      end
-
-    {:reply, :ok, dispatch(state)}
-  end
-
-  def handle_call(:flush, from, state) do
-    {:noreply, dispatch(%{state | due: state.seq, waiters: [{state.seq, from} | state.waiters]})}
-  end
-
-  defp insert(state, config, formatter, event) do
-    item = {state.seq + 1, config, formatter, event}
-    %{state | queue: :queue.in(item, state.queue), size: state.size + 1, seq: state.seq + 1}
+  def handle_call({:flush, seq}, from, state) do
+    {:noreply, dispatch(%{state | due: max(seq, state.due), waiters: [{seq, from} | state.waiters]})}
   end
 
   @impl true
+  def handle_info(:dispatch, state) do
+    :ets.delete(state.queue.counters, :wake)
+    {:noreply, dispatch(state)}
+  end
+
   def handle_info({:timeout, timer, :flush}, %{timer: timer} = state) do
-    {:noreply, dispatch(%{state | timer: nil, due: state.seq})}
+    {:noreply, dispatch(%{state | timer: nil, due: Queue.marker()})}
   end
 
   def handle_info({:timeout, _, :flush}, state), do: {:noreply, state}
 
   def handle_info({ref, _result}, state) when is_reference(ref) do
     Process.demonitor(ref, [:flush])
-    {:noreply, dispatch(%{state | tasks: Map.delete(state.tasks, ref)})}
+    {:noreply, complete(state, ref)}
   end
 
-  def handle_info({:DOWN, ref, :process, _, _reason}, state) do
-    {_, count} = Map.fetch!(state.tasks, ref)
-    drop(state.id, :worker_exit, count)
-    {:noreply, dispatch(%{state | tasks: Map.delete(state.tasks, ref)})}
+  def handle_info({:DOWN, ref, :process, _, _}, state) do
+    {_, count, _} = Map.fetch!(state.tasks, ref)
+    Queue.drop(state.queue, :worker_exit, count)
+    {:noreply, complete(state, ref)}
+  end
+
+  defp complete(state, ref) do
+    Queue.inc(state.queue, :in_flight, -1)
+    dispatch(%{state | tasks: Map.delete(state.tasks, ref)})
   end
 
   defp dispatch(state) do
-    case :queue.peek(state.queue) do
-      :empty ->
-        notify(cancel_timer(state), state.seq + 1)
+    case Queue.first(state.queue) do
+      :"$end_of_table" ->
+        notify(cancel_timer(state), :infinity)
 
-      {:value, {first, config, _, _}} ->
+      {first, [{_, _, {config, _, _}}]} ->
         state = notify(state, first)
 
         cond do
           map_size(state.tasks) >= config.max_concurrency ->
             schedule(state, config)
 
-          state.size >= config.batch_size or first <= state.due ->
+          first <= state.due or :ets.info(state.queue.events, :size) >= config.batch_size ->
             state |> launch(first, config) |> dispatch()
 
           true ->
@@ -113,27 +136,36 @@ defmodule Glasgow.Buffer do
   end
 
   defp launch(state, first, config) do
-    state = cancel_timer(state)
-    {batch, queue} = take(state.queue, config, config.batch_size, [])
-    id = state.id
+    q = state.queue
 
-    task =
-      Task.Supervisor.async_nolink(Glasgow.TaskSupervisor, fn ->
-        Process.put(:glasgow_internal, true)
-        Glasgow.Log.deliver(id, config, batch)
-      end)
+    case take(q, config, config.batch_size, []) do
+      [] ->
+        state
 
-    count = length(batch)
-    %{state | queue: queue, size: state.size - count, tasks: Map.put(state.tasks, task.ref, {first, count})}
+      batch ->
+        task =
+          Task.Supervisor.async_nolink(Glasgow.TaskSupervisor, fn ->
+            Process.put(:glasgow_internal, true)
+            Glasgow.Log.deliver(q, config, batch)
+          end)
+
+        Queue.inc(q, :in_flight, 1)
+        %{cancel_timer(state) | tasks: Map.put(state.tasks, task.ref, {first, length(batch), task.pid})}
+    end
   end
 
-  # Never send queued events with credentials or labels from a newer configuration.
-  defp take(queue, _, 0, acc), do: {Enum.reverse(acc), queue}
+  defp take(_, _, 0, acc), do: Enum.reverse(acc)
 
-  defp take(queue, config, left, acc) do
-    case :queue.out(queue) do
-      {{:value, {_, ^config, formatter, event}}, rest} -> take(rest, config, left - 1, [{formatter, event} | acc])
-      _ -> {Enum.reverse(acc), queue}
+  defp take(q, config, left, acc) do
+    case Queue.first(q) do
+      {key, [{_, _, {^config, _, _}}]} ->
+        case Queue.take(q, key) do
+          nil -> take(q, config, left, acc)
+          {_, formatter, event} -> take(q, config, left - 1, [{formatter, event} | acc])
+        end
+
+      _ ->
+        Enum.reverse(acc)
     end
   end
 
@@ -145,33 +177,45 @@ defmodule Glasgow.Buffer do
     %{state | timer: nil}
   end
 
-  # A flush waits only for events accepted before its call, including in-flight batches.
   defp notify(%{waiters: []} = state, _), do: state
 
   defp notify(state, first) do
-    earliest = Enum.reduce(state.tasks, first, fn {_, {seq, _}}, acc -> min(seq, acc) end)
+    earliest = Enum.reduce(state.tasks, first, fn {_, {seq, _, _}}, acc -> min(seq, acc) end)
     {done, pending} = Enum.split_with(state.waiters, fn {seq, _} -> seq < earliest end)
     for {_, from} <- done, do: GenServer.reply(from, :ok)
     %{state | waiters: pending}
   end
 
-  defp drop(id, reason, count \\ 1), do: :telemetry.execute([:glasgow, :drop], %{count: count}, %{handler: id, reason: reason})
-
   @impl true
-  def terminate(reason, state) when reason in [:normal, :shutdown], do: drain(dispatch(%{state | due: state.seq}))
+  def terminate(reason, state) when reason in [:normal, :shutdown] do
+    :ets.insert(state.queue.counters, {:closing})
+    timeout = :ets.lookup_element(state.queue.counters, :limits, 4, 15_000)
+    deadline = System.monotonic_time(:millisecond) + timeout
+    drain(dispatch(%{state | due: :infinity}), deadline)
+  end
+
   def terminate(_, _), do: :ok
 
-  defp drain(%{tasks: tasks}) when map_size(tasks) == 0, do: :ok
+  defp drain(%{tasks: tasks}, _) when map_size(tasks) == 0, do: :ok
 
-  defp drain(state) do
+  defp drain(state, deadline) do
     receive do
-      {ref, _} = message when is_reference(ref) ->
-        {:noreply, state} = handle_info(message, state)
-        drain(state)
+      {ref, _} = message when is_reference(ref) -> resume(state, message, deadline)
+      {:DOWN, _, :process, _, _} = message -> resume(state, message, deadline)
+    after
+      max(0, deadline - System.monotonic_time(:millisecond)) ->
+        n =
+          Enum.reduce(state.tasks, :ets.info(state.queue.events, :size), fn {_, {_, count, pid}}, sum ->
+            Process.exit(pid, :kill)
+            sum + count
+          end)
 
-      {:DOWN, _, :process, _, _} = message ->
-        {:noreply, state} = handle_info(message, state)
-        drain(state)
+        Queue.drop(state.queue, :shutdown_timeout, n)
     end
+  end
+
+  defp resume(state, message, deadline) do
+    {:noreply, state} = handle_info(message, state)
+    drain(state, deadline)
   end
 end

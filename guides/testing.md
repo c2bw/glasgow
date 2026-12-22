@@ -1,18 +1,39 @@
 # Testing and benchmarks
 
-Run these commands from a checkout of the Glasgow repository.
+[GitHub Actions](https://github.com/c2bw/glasgow/actions/workflows/ci.yml)
+checks pull requests and pushes to `main`, `develop`, `release/**` and `hotfix/**`.
+The matrix pairs Elixir 1.20.0 with OTP 28 and Elixir 1.20.2 with OTP 29.
+Both use stable Rust to build Snappyrex. Both run the offline suite with a
+90% line coverage threshold and integration tests against disposable Loki.
+The OTP 29 job also runs Credo and Dialyzer and uploads the HTML coverage report.
+No external Loki credentials are needed.
+
+Run the offline checks from a checkout of the Glasgow repository.
 
 ```sh
-mix deps.get
+mix deps.get --check-locked
+mix deps.unlock --check-unused
+mix hex.audit
 mix format --check-formatted
-mix test
-mix docs
+MIX_ENV=prod mix compile --warnings-as-errors
+mix docs --warnings-as-errors
+mix credo
+mix test --cover --warnings-as-errors
+mix dialyzer
 ```
 
-The default suite uses mocks and a loopback HTTP server. The optional Loki test
+The default suite uses mocks, StreamData properties and a loopback HTTP server.
+It tests suspended dispatch, concurrent producers, overflow and blocked worker
+shutdown. To repeat the stress tests, run
+`mix test test/glasgow/hardening_test.exs --repeat-until-failure 15`.
+
+The first live Loki test
 registers a real OTP handler, sends plain, report and format-string events,
 queries by structured metadata and checks isolation between tenants when
-`LOKI_ORG_ID` is set.
+`LOKI_ORG_ID` is set. The second verifies JSON streams across multiple tenants.
+The built-in formatter and the documented `Glasgow.send`, `Glasgow.flush` and
+`Glasgow.stats` functions are public interfaces. Buffer internals and generated
+Protobuf modules can change between releases.
 
 ## Run with disposable Loki
 

@@ -52,6 +52,34 @@ defmodule Glasgow.HTTPTest do
     end
   end
 
+  def observe([:glasgow, event], measures, %{handler: :http_test}, pid), do: send(pid, {event, measures})
+  def observe(_, _, _, _), do: :ok
+
+  test "reports one retry, compression and flush measurements" do
+    {url, task} = server([503, 204])
+    events = for key <- [:queue, :retry, :batch, :flush], do: [:glasgow, key]
+    :ok = :telemetry.attach_many(:http_check, events, &__MODULE__.observe/4, self())
+
+    on_exit(fn ->
+      :telemetry.detach(:http_check)
+      Glasgow.Buffer.remove(:http_test)
+    end)
+
+    config = %{url: url, labels: [{"app", "test"}], max_retries: 1}
+    {:ok, h} = Glasgow.adding_handler(%{id: :http_test, config: config, formatter: Logger.Formatter.new()})
+    Glasgow.log(%{level: :info, msg: {:string, "hello"}, meta: %{time: System.system_time(:microsecond)}}, h)
+    Glasgow.flush(:http_test)
+    assert length(Task.await(task)) == 2
+    assert_received {:retry, %{attempt: 1, delay: ms}}
+    assert ms in 1..100
+    assert_received {:batch, %{bytes: raw, compressed_bytes: encoded, streams: 1}}
+    assert raw > 0 and encoded > 0
+    assert_received {:queue, %{queued: 1}}
+    assert_received {:flush, %{duration: duration}}
+    assert duration > 0
+    assert %{delivered: 1, retries: 1} = Glasgow.stats(:http_test)
+  end
+
   test "zero retries returns the first failure" do
     {url, task} = server([503])
     assert {:error, 503, _} = Glasgow.send(url, [{"app", "test"}], "hello", nil, max_retries: 0)

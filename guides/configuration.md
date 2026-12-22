@@ -39,13 +39,14 @@ Glasgow sees them.
 
 ## Handler reference
 
-All fields below belong in the nested `config` map.
+All fields below belong in the nested `config` map. Unknown keys and empty
+label lists are rejected. A misspelled field can prevent handler registration.
 
 | Key | Type | Default | Purpose |
 | --- | --- | --- | --- |
 | `url` | string | required | HTTP(S) base URL. Omit credentials, query, fragment and the `/loki/api/v1/push` suffix. |
 | `level` | Logger level | `:info` | Minimum level forwarded by Glasgow. |
-| `labels` | list of string pairs | `[]` | Supply at least one stream label for Loki. |
+| `labels` | list of label pairs | required | Include at least one static or dynamic label. |
 | `metadata` | list of atoms or `:all` | `[]` | Keys for the `$metadata` section of Logger.Formatter. |
 | `structured_metadata` | list of atoms | `[]` | Keys stored on each entry separately from the line. |
 | `batch_size` | positive integer | `100` | Maximum entries per push. Use `1` for immediate dispatch when a worker is free. |
@@ -59,6 +60,34 @@ All fields below belong in the nested `config` map.
 | `auth` | tuple or `nil` | `nil` | `{:basic, "user:password"}` or `{:bearer, token}`. |
 | `headers` | list of string pairs | `[]` | Extra HTTP headers such as `[{"X-Source", "orders"}]`. |
 | `http_options` | keyword list | `[]` | Options passed to Req, detailed below. |
+
+### Optional delivery controls
+
+| Key | Type | Default | Purpose |
+| --- | --- | --- | --- |
+| `shutdown_timeout` | positive integer | `15000` | Drain deadline in milliseconds, at most 4,294,967,295. |
+| `max_buffer_bytes` | positive integer or `:infinity` | `:infinity` | Estimated bytes of queued events, configuration and formatter options. |
+| `max_batch_bytes` | positive integer or `:infinity` | `:infinity` | Maximum uncompressed Protobuf request size. |
+| `max_line_bytes` | positive integer or `:infinity` | `:infinity` | Maximum formatted UTF-8 bytes per line. |
+| `oversized_line` | `:truncate` or `:drop` | `:truncate` | Trim to a UTF-8 boundary or drop the entry. Built-in JSON always drops oversized entries. |
+| `circuit_breaker` | map or `nil` | `nil` | Consecutive failure threshold and cooldown in milliseconds. |
+| `tenant_route` | tuple or `nil` | `nil` | Metadata key and allowlisted mapping to tenant IDs. |
+
+Choose limits for your deployment. For example, the following map bounds
+buffered data and stops sending after five consecutive failures.
+
+```elixir
+%{
+  url: "https://logs.example.com",
+  labels: [{"service_name", "checkout"}],
+  max_buffer_bytes: 50_000_000,
+  max_batch_bytes: 1_000_000,
+  max_line_bytes: 256_000,
+  oversized_line: :drop,
+  shutdown_timeout: 20_000,
+  circuit_breaker: %{threshold: 5, cooldown: 30_000}
+}
+```
 
 ### HTTP options
 
@@ -120,6 +149,47 @@ Logger.info("order accepted", region: "eu", request_id: "req-42")
 Structured keys follow the same naming rule as labels. Missing keys are omitted.
 Valid UTF-8 binaries pass through and other values use `inspect/1`.
 Select keys explicitly to avoid forwarding sensitive fields.
+
+## Dynamic labels and tenant routing
+
+These optional settings apply to the handler. Direct sends require literal
+string label values. The following handler routes by a trusted metadata key
+and creates separate streams for each severity and region.
+
+```elixir
+%{
+  formatter: {Glasgow.JSONFormatter, %{metadata: [:request_id]}},
+  config: %{
+    url: "https://logs.example.com",
+    labels: [
+      {"service_name", "checkout"},
+      {"severity", {:event, :level}},
+      {"region", {:metadata, :region, ["eu", "us"]}}
+    ],
+    tenant_route: {:team, %{orders: "tenant-a", inventory: "tenant-b"}}
+  }
+}
+```
+
+```elixir
+require Logger
+Logger.error("payment declined", team: :orders, region: "eu", request_id: "req-42")
+```
+
+The event goes to `tenant-a`. Routing overrides `org_id` and drops missing
+or unmapped values. Set the routing key from trusted application context.
+For separate credentials or URLs, register independent handler IDs and
+use OTP filters to restrict which events each receives.
+
+The shorter `{:metadata, :region}` accepts any UTF-8 string. A missing,
+invalid or disallowed value drops the event. Prefer the allowlist for a
+bounded set of streams. Keep request IDs in metadata. Entries with matching
+labels are grouped together, and streams for one tenant can share a request.
+
+The JSON formatter emits `timestamp`, `level`, `message` and a nested `metadata`
+object. It uses OTP formatting for the message, including reports. Only keys
+selected in the formatter options enter the JSON object. The separate
+`structured_metadata` setting continues to work.
 
 ## Custom formatters
 
