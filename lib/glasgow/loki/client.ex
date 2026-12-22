@@ -27,7 +27,22 @@ defmodule Glasgow.Loki.Client do
     path = Keyword.get(opts, :path, @api_push_path)
     {:ok, encoded} = PushRequest.encode(request) |> Snappyrex.compress(format: :raw)
 
-    Req.new(method: :post, base_url: base_url, url: path, headers: headers(opts), body: encoded, retry: retry(opts))
+    opts
+    |> Keyword.get(:http_options, [])
+    |> Keyword.merge(
+      method: :post,
+      redirect: false,
+      auth: Keyword.get(opts, :auth),
+      base_url: base_url,
+      url: path,
+      headers: headers(opts),
+      body: encoded,
+      retry: Keyword.get(opts, :retry, :transient),
+      max_retries: Keyword.get(opts, :max_retries, 3),
+      retry_delay: &backoff/1,
+      retry_log_level: false
+    )
+    |> Req.new()
     |> Req.post()
     |> case do
       {:ok, %Req.Response{status: 204}} -> :ok
@@ -44,8 +59,9 @@ defmodule Glasgow.Loki.Client do
       nil -> []
       org_id -> [{"X-Scope-OrgID", org_id}]
     end
+    |> Enum.concat(Keyword.get(opts, :headers, []))
     |> Enum.concat([{"Content-Type", "application/x-protobuf"}])
   end
 
-  defp retry(opts), do: Keyword.get(opts, :retry, :safe_transient)
+  defp backoff(attempt), do: :rand.uniform(100 * Integer.pow(2, min(attempt, 6)))
 end

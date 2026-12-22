@@ -2,6 +2,8 @@ defmodule Glasgow.LogTest do
   use ExUnit.Case
   use Mimic
 
+  setup :set_mimic_global
+
   test "forwards each string, report and format-string event exactly once" do
     parent = self()
 
@@ -12,7 +14,13 @@ defmodule Glasgow.LogTest do
 
     handler = %{
       formatter: Logger.Formatter.new(format: "$level $message", colors: [enabled: false]),
-      config: %{level: :info, url: "http://localhost:3100", labels: [{"app", "test"}], metadata: []}
+      config: %{
+        batch_size: 1,
+        level: :info,
+        url: "http://localhost:3100",
+        labels: [{"app", "test"}],
+        metadata: []
+      }
     }
 
     time = 1_683_900_000_123_456
@@ -26,10 +34,7 @@ defmodule Glasgow.LogTest do
       assert :ok = Glasgow.log(%{level: :error, msg: msg, meta: Map.put(extra, :time, time)}, handler)
     end
 
-    for pid <- Task.Supervisor.children(Glasgow.TaskSupervisor) do
-      ref = Process.monitor(pid)
-      assert_receive {:DOWN, ^ref, :process, ^pid, _}, 1000
-    end
+    assert :ok = Glasgow.flush()
 
     lines =
       for _ <- 1..3 do

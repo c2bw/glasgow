@@ -1,107 +1,18 @@
 defmodule Glasgow do
-  @moduledoc """
-  An Elixir logger handler for sending logs to [`Grafana Loki`](https://github.com/grafana/loki).
+  @external_resource "README.md"
+  @moduledoc "README.md" |> File.read!() |> String.split("\n", parts: 2) |> List.last()
 
-  ## Installation
-
-  The package can be installed by adding `glasgow` to your list of dependencies in `mix.exs`:
-
-  ```elixir
-  def deps do
-  [
-    {:glasgow, "~> 0.1.3"}
-  ]
-  end
-  ```
-
-  ## Configuration
-
-  Example of a basic configuration for `config.exs` or `runtime.exs`:
-
-  ```elixir
-  config :my_app, :logger, [
-  {:handler, :glasgow, Glasgow,
-   %{
-     config: %{
-       level: :info,
-       url: System.get_env("URL", "http://localhost:3100"),
-       labels: [
-         {"service_name", "service_1"},
-         {"env", "env_1"}
-       ]
-     },
-     formatter: Logger.Formatter.new()
-   }}
-  ]
-  ```
-
-  Once defined, the handler can be explicitly attached with `add_handlers/1`.
-
-  For example, in your `Application.start/2`:
-  ```elixir
-  @impl true
-  def start(_type, _args) do
-    ...
-
-    :ok = Logger.add_handlers(:my_app)
-
-    ...
-
-    Supervisor.start_link(children, opts)
-  end
-  ```
-
-  #### Advanced Configuration
-  Elixir `Logger` handlers can be configured with [`filters`](https://hexdocs.pm/logger/Logger.html#module-filtering) and `metadata` to provide control and context.
-
-  ```elixir
-  config :my_app, :logger, [
-  {:handler, :glasgow, Glasgow,
-   %{
-     config: %{
-       level: :info,
-       url: System.get_env("URL", "http://localhost:3100"),
-       labels: [
-         {"service_name", "service_1"},
-         {"env", "env_1"}
-       ],
-       metadata: [:my_metadata_key]
-     },
-     formatter: Logger.Formatter.new(),
-     filters: [filter_name: {&MyModule.filter/2, []}]
-   }}
-  ]
-  ```
-
-  ## Usage
-
-  Once the handler has been configured and attached, logs can be sent to Loki using the standard `Logger` module.
-
-  ```elixir
-  Logger.info("Hello, world!")
-  ```
-
-  The library also provides a `send/4` function for sending messages directly and bypass the `Logger`.
-
-  ```elixir
-  Glasgow.send("http://localhost:3100", [{"label1","value1"}], "message", DateTime.utc_now())
-  ```
-
-
-  ## Requirements
-  The library requires the `Rust` toolchain because it depends on [`Snappyrex`](https://github.com/c2bw/snappyrex) for Snappy compression.
-  """
   @behaviour :logger_handler
 
+  @doc "Wait for queued deliveries and retries to finish. Delivery failures are reported separately."
+  @spec flush(atom(), timeout()) :: :ok
+  def flush(id \\ :glasgow, timeout \\ 15_000), do: Glasgow.Buffer.flush(id, timeout)
+
   @impl true
-  def log(
-        %{level: lvl} = event,
-        %{formatter: formatter, config: %{level: want_lvl, url: url, labels: labels, metadata: want_md}} = _
-      ) do
-    Logger.compare_levels(lvl, want_lvl)
-    |> case do
-      :lt -> :ok
-      _ -> Glasgow.Log.push(event, formatter, url, labels, want_md)
+  def log(%{level: level} = event, %{formatter: formatter, config: config} = handler) do
+    unless Process.get(:glasgow_internal) || Logger.compare_levels(level, config.level) == :lt do
+      config = if is_struct(config, Glasgow.Configuration), do: config, else: struct(Glasgow.Configuration, config)
+      Glasgow.Buffer.enqueue(Map.get(handler, :id, :glasgow), config, formatter, event)
     end
 
     :ok
@@ -114,10 +25,7 @@ defmodule Glasgow do
   def changing_config(_setOrUpdate, _old_config, new_config), do: validate_handler_config(new_config)
 
   @impl true
-  def removing_handler(_config) do
-    # There is no need to clean up here, Loki client does not create a permanent connection.
-    :ok
-  end
+  def removing_handler(%{id: id}), do: Glasgow.Buffer.remove(id)
 
   defp validate_handler_config(handler_config) do
     handler_config
@@ -143,9 +51,19 @@ defmodule Glasgow do
     handler_config
     |> Map.get(:formatter, nil)
     |> case do
-      nil -> {:error, "formatter configuration is missing"}
-      {Logger.Formatter, %Logger.Formatter{}} -> {:ok, handler_config}
-      other -> {:error, "formatter configuration is invalid, got: #{inspect(other)}"}
+      nil ->
+        {:error, "formatter configuration is missing"}
+
+      {Logger.Formatter, %Logger.Formatter{}} ->
+        {:ok, handler_config}
+
+      {module, _opts} when is_atom(module) and module != Logger.Formatter ->
+        if Code.ensure_loaded?(module) and function_exported?(module, :format, 2),
+          do: {:ok, handler_config},
+          else: {:error, "formatter must implement format/2"}
+
+      _ ->
+        {:error, "invalid formatter configuration"}
     end
   end
 
@@ -157,19 +75,24 @@ defmodule Glasgow do
   * `base_url` - The base URL of the Loki server.
   * `labels` - A list of labels to attach to the log entry.
   * `msg` - The log message.
-  * `time` - The timestamp of the log entry. If not provided, the current time is used.
+  * `time` - A datetime or Unix microseconds. Defaults to the current time.
+  * `opts` - Optional `:org_id`, `:auth`, `:headers`, `:http_options` and `:max_retries`.
   """
-  @spec send(String.t(), list(), String.t(), DateTime.t() | NaiveDateTime.t() | non_neg_integer() | nil) ::
+  @spec send(String.t(), list(), String.t(), DateTime.t() | NaiveDateTime.t() | integer() | nil, keyword()) ::
           :ok | {:error, non_neg_integer(), term()}
-  def send(base_url, labels, msg, time \\ nil) when is_binary(base_url) and is_binary(msg) do
-    loki_timestamp =
-      case time do
-        nil -> Glasgow.Timestamp.now()
-        t -> Glasgow.Timestamp.from(t)
-      end
+  def send(base_url, labels, msg, time \\ nil, opts \\ []) when is_binary(base_url) and is_binary(msg) do
+    settings = opts |> Map.new() |> Map.merge(%{url: base_url, labels: labels})
 
-    Glasgow.Loki.Request.entry(msg, loki_timestamp)
-    |> Glasgow.Loki.Request.from_entry(labels)
-    |> Glasgow.Loki.Client.push(base_url)
+    case Glasgow.Configuration.validate_and_set(settings) do
+      {:ok, config} ->
+        timestamp = if is_nil(time), do: Glasgow.Timestamp.now(), else: Glasgow.Timestamp.from(time)
+
+        Glasgow.Loki.Request.entry(msg, timestamp)
+        |> Glasgow.Loki.Request.from_entry(labels)
+        |> Glasgow.Loki.Client.push(base_url, Glasgow.Configuration.client_options(config))
+
+      {:error, reason} ->
+        {:error, 400, reason}
+    end
   end
 end

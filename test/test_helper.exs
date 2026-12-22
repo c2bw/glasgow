@@ -1,2 +1,2 @@
 Mimic.copy(Req)
-ExUnit.start()
+ExUnit.start(exclude: [:loki])
