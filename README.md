@@ -23,11 +23,13 @@ format strings from existing code. For a single synchronous push, use `Glasgow.s
 Add the following entry to the dependency list in `mix.exs` and run `mix deps.get`.
 
 ```elixir
-{:glasgow, "~> 0.2.4"}
+{:glasgow, "~> 0.2.5"}
 ```
 
-Glasgow requires Elixir `~> 1.20`. Install Rust and Cargo on the build machine
-to compile [Snappyrex](https://hex.pm/packages/snappyrex).
+Glasgow requires Elixir `~> 1.20`. Starting with Snappyrex 0.2.0, builds on
+[supported platforms](https://github.com/c2bw/snappyrex/tree/v0.2.0#installation)
+download a precompiled library and verify its checksum. Rust is only required
+for [source builds](https://github.com/c2bw/snappyrex/tree/v0.2.0#building-from-source).
 
 ## Quick start
 

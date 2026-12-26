@@ -3,7 +3,7 @@
 [GitHub Actions](https://github.com/c2bw/glasgow/actions/workflows/ci.yml)
 checks pull requests and pushes to `main`, `develop`, `release/**` and `hotfix/**`.
 The matrix pairs Elixir 1.20.0 and OTP 28 with Loki 3.4.3, and Elixir 1.20.2 and OTP 29 with Loki 3.5.0.
-Both use stable Rust to build Snappyrex. Both run the offline suite with a
+Both jobs use the precompiled Snappyrex library and run the offline suite with a
 90% line coverage threshold and integration tests against disposable Loki.
 The OTP 29 job also runs Credo and Dialyzer and uploads the HTML coverage report.
 No external Loki credentials are needed.
