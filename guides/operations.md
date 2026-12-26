@@ -130,7 +130,7 @@ batch across all attempts. Direct sends return their outcome to the caller.
 | HTTP 404 or redirect | Point `url` at the final base URL. Glasgow appends the push path and disables redirects. |
 | HTTP 429 or frequent drops | Check ingestion limits and worker latency before increasing concurrency. Increasing queue capacity buys time during bursts and uses more memory. |
 | `:format` drops | Check that the formatter handles OTP reports and format strings and returns valid chardata. |
-| Native dependency fails to compile | Run `rustc --version` and `cargo --version` in the build environment. Install the Rust toolchain there and retry `mix deps.compile snappyrex`. |
+| Snappyrex fails to compile | Check platform support and access to [GitHub release assets](https://github.com/c2bw/snappyrex/releases) from the build machine. For unsupported targets, follow the [source build instructions](https://github.com/c2bw/snappyrex/tree/v0.2.0#building-from-source). |
 
 ## Patch upgrade
 
@@ -145,7 +145,7 @@ Static labels, Snappyrex compression and the default retry count are unchanged.
 
 For applications moving from 0.1.x, follow these steps.
 
-1. Set the dependency to `{:glasgow, "~> 0.2.4"}` and run `mix deps.update glasgow`.
+1. Set the dependency to `{:glasgow, "~> 0.2.5"}` and run `mix deps.update glasgow`.
 2. Check the URL and label names against the [configuration reference](configuration.md).
    Remove duplicate labels and move credentials to `auth`.
 3. Allow for batching. Set `batch_size: 1` if a worker should start as soon as

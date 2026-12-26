@@ -44,9 +44,6 @@ jobs:
           otp-version: ${{ matrix.otp }}
           elixir-version: ${{ matrix.elixir }}
 
-      - name: Select stable Rust for Snappyrex
-        run: rustup default stable
-
       - name: Check locked dependencies
         run: |
           mix deps.get --check-locked
