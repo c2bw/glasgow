@@ -1,7 +1,7 @@
 defmodule Glasgow.MixProject do
   use Mix.Project
 
-  @version "0.2.4"
+  @version "0.2.5"
   @url "https://github.com/c2bw/glasgow"
 
   def project do
@@ -32,7 +32,7 @@ defmodule Glasgow.MixProject do
       {:dialyxir, "~> 1.4", only: :dev, runtime: false},
       {:mimic, "~> 1.7", only: :test},
       {:ex_doc, "~> 0.37.3", only: :dev, runtime: false},
-      {:snappyrex, "~> 0.1.2"},
+      {:snappyrex, "~> 0.2.0"},
       {:protobuf, "~> 0.17.0"},
       {:telemetry, "~> 1.0"},
       {:req, "~> 0.6.0"}

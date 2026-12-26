@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.5](https://github.com/c2bw/glasgow/compare/v0.2.4...v0.2.5)
+
+### Changed
+
+- Upgrade Snappyrex to 0.2.0 so builds on supported platforms no longer require Rust.
+
 ## [0.2.4](https://github.com/c2bw/glasgow/compare/v0.2.3...v0.2.4)
 
 ### Added
